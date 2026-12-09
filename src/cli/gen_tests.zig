@@ -1,17 +1,29 @@
 //! Docs, man, completions, skill and doctor generation.
+
 const std = @import("std");
 const proto = @import("proto");
 const cli = @import("root.zig");
+const testing = @import("testing.zig");
 const t = std.testing;
 
-const G = cli.Generator(.{
+const G = testing.Generator(.{
     .format = 1,
     .tool = "gen-test",
     .summary = "Gen \"test\" | tool",
     .verbs = .{
         .{ .name = "pane.set_title", .summary = "Set a *title*", .params = .{
-            .{ .name = "title", .summary = "New title", .type = .{ .kind = .string }, .required = true },
-            .{ .name = "mode", .summary = "Mode", .type = .{ .kind = .string, .choices = .{ "it's", "a|b" } }, .default = "it's" },
+            .{
+                .name = "title",
+                .summary = "New title",
+                .type = .{ .kind = .string },
+                .required = true,
+            },
+            .{
+                .name = "mode",
+                .summary = "Mode",
+                .type = .{ .kind = .string, .choices = .{ "it's", "a|b" } },
+                .default = "it's",
+            },
             .{ .name = "sticky", .summary = "Keep it", .type = .{ .kind = .boolean } },
         }, .result = .{ .kind = .null }, .grant = .write, .errors = .{
             .{ .code = "conflict.pane_busy", .summary = "Pane is busy" },
@@ -19,7 +31,14 @@ const G = cli.Generator(.{
             .{ .params = .{ .title = "it's -here", .sticky = true }, .result = null },
             .{ .params = .{ .title = "-dash" }, .result = null },
         } },
-        .{ .name = "count", .summary = "Count up", .streams = true, .item = .{ .kind = .integer }, .result = .{ .kind = .null }, .grant = .read },
+        .{
+            .name = "count",
+            .summary = "Count up",
+            .streams = true,
+            .item = .{ .kind = .integer },
+            .result = .{ .kind = .null },
+            .grant = .read,
+        },
     },
 });
 
@@ -29,12 +48,14 @@ fn escape(f: *const fn (*std.Io.Writer, []const u8) anyerror!void, in: []const u
     try f(&out.writer, in);
     return out.toOwnedSlice();
 }
+
 fn markdownDocs() ![]u8 {
     var out: std.Io.Writer.Allocating = .init(t.allocator);
     errdefer out.deinit();
     try cli.docs.writeMarkdown(G, &out.writer);
     return out.toOwnedSlice();
 }
+
 fn contains(haystack: []const u8, needle: []const u8) !void {
     if (std.mem.indexOf(u8, haystack, needle) == null) {
         std.debug.print("missing: {s}\n", .{needle});
@@ -43,7 +64,11 @@ fn contains(haystack: []const u8, needle: []const u8) !void {
 }
 
 test "gen: escaping for shell, YAML, roff and Markdown" {
-    const cases = [_]struct { f: *const fn (*std.Io.Writer, []const u8) anyerror!void, in: []const u8, out: []const u8 }{
+    const cases = [_]struct {
+        f: *const fn (*std.Io.Writer, []const u8) anyerror!void,
+        in: []const u8,
+        out: []const u8,
+    }{
         .{ .f = cli.docs.shell, .in = "hi", .out = "hi" },
         .{ .f = cli.docs.shell, .in = "it's $x", .out = "'it'\\''s $x'" },
         .{ .f = cli.docs.shell, .in = "", .out = "''" },
@@ -79,12 +104,21 @@ test "gen: Markdown docs cover every verb deterministically" {
     try contains(md, "- MCP tool: none (local command)");
     try contains(md, "| `--mode` | string (one of: it's, a\\|b) | no | \"it's\" | Mode |");
     try contains(md, "| `conflict.pane_busy` | 5 | Pane is busy |");
-    try contains(md, "gen-test pane set-title --title 'it'\\''s -here' --sticky=true --json\n# => null");
+    try contains(
+        md,
+        "gen-test pane set-title --title 'it'\\''s -here' --sticky=true --json\n# => null",
+    );
     try contains(md, "gen-test pane set-title --title=-dash --json");
     try contains(md, "- Streams:");
     try contains(md, "Exit status: on success, `result.status`");
     // Verbs in wire-name order.
-    try t.expect(std.mem.indexOf(u8, md, "### `gen-test count`").? < std.mem.indexOf(u8, md, "### `gen-test pane set-title`").?);
+    try t.expect(
+        std.mem.indexOf(u8, md, "### `gen-test count`").? < std.mem.indexOf(
+            u8,
+            md,
+            "### `gen-test pane set-title`",
+        ).?,
+    );
 }
 
 test "gen: man pages, one per verb plus the overview" {
@@ -98,7 +132,8 @@ test "gen: man pages, one per verb plus the overview" {
         try t.expect(std.mem.startsWith(u8, p.content, ".TH \""));
         // No line may start with a raw control character from user text.
         var lines = std.mem.splitScalar(u8, p.content, '\n');
-        while (lines.next()) |line| if (line.len > 0 and line[0] == '\'') return error.TestUnexpectedResult;
+        while (lines.next()) |line| if (line.len > 0 and
+            line[0] == '\'') return error.TestUnexpectedResult;
         if (std.mem.eql(u8, p.name, "gen-test-pane-set-title.1")) {
             found = true;
             try contains(p.content, ".TH \"GEN-TEST-PANE-SET-TITLE\" \"1\"");
@@ -107,6 +142,68 @@ test "gen: man pages, one per verb plus the overview" {
         }
     }
     try t.expect(found);
+}
+
+test "gen: help and the man page name the resource of a verb's grant" {
+    const R = cli.WithBootstrap(.{ .tool = "res-test", .summary = "Resource", .verbs = &.{
+        .{
+            .name = "config.set",
+            .summary = "Set a key",
+            .result = .{ .kind = .null },
+            .grant = .admin,
+            .resource = "config:root",
+        },
+    } }, &.{}, .{});
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try contains(try R.help(a, "config set"), "  wire: config.set; grant: admin on config:root\n");
+    try contains(try R.help(a, "doctor"), "  wire: doctor; grant: read\n");
+    var found = false;
+    for (try cli.docs.manPages(R, a)) |p| {
+        if (!std.mem.eql(u8, p.name, "res-test-config-set.1")) continue;
+        found = true;
+        try contains(p.content, "; grant: admin on \\&config:root.\n");
+    }
+    try t.expect(found);
+}
+
+test "gen: a manifest verb's resource reaches the model, help, docs, the skill table and the digest" {
+    const M = testing.Generator(
+        .{ .format = 1, .tool = "res-man", .summary = "Resource", .verbs = .{
+            .{
+                .name = "vault.seal",
+                .summary = "Seal it",
+                .result = .{ .kind = .null },
+                .grant = .admin,
+                .resource = "vault:main",
+            },
+        } },
+    );
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const verb = for (M.schema.verbs) |v| {
+        if (std.mem.eql(u8, v.name, "vault.seal")) break v;
+    } else unreachable;
+
+    try t.expectEqualStrings("vault:main", verb.resource.?);
+    try contains(try M.help(a, "vault seal"), "  wire: vault.seal; grant: admin on vault:main\n");
+    var out: std.Io.Writer.Allocating = .init(a);
+    try cli.docs.writeMarkdown(M, &out.writer);
+    try contains(out.written(), "- Grant: `admin` on `vault:main`\n");
+    out.clearRetainingCapacity();
+    try cli.docs.writeSkill(M, &out.writer, "");
+    try contains(out.written(), "| `res-man vault seal` | `admin` on `vault:main` | Seal it |\n");
+    try contains(out.written(), "| `res-man doctor` | `read` | ");
+    for ((try cli.digest.manifest(M, a)).object.get("verbs").?.array.items) |v| {
+        const r = v.object.get("resource");
+        if (std.mem.eql(u8, v.object.get("name").?.string, "vault.seal"))
+            try t.expectEqualStrings("vault:main", r.?.string)
+        else
+            try t.expect(r == null);
+    }
 }
 
 test "gen: completions derive the command tree, flags and choices" {
@@ -124,7 +221,13 @@ test "gen: completions derive the command tree, flags and choices" {
         try contains(script, if (shell == .fish) "'it\\'s' 'a|b'" else "'it'\\''s' 'a|b'");
         // Nothing contacts the daemon: no command other than the generated
         // functions and shell builtins is invoked.
-        try t.expect(std.mem.indexOf(u8, script, "gen-test ") == null or std.mem.indexOf(u8, script, "gen-test completions") != null);
+        try t.expect(
+            std.mem.indexOf(u8, script, "gen-test ") == null or std.mem.indexOf(
+                u8,
+                script,
+                "gen-test completions",
+            ) != null,
+        );
     }
 }
 
@@ -132,7 +235,13 @@ test "gen: SKILL.md front matter, read-only default and notes" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const md = try cli.skill.render(G, arena.allocator(), "Hand-written note.");
-    try t.expect(std.mem.startsWith(u8, md, "---\nname: gen-test\ndescription: \"Gen \\\"test\\\" | tool\"\n---\n"));
+    try t.expect(
+        std.mem.startsWith(
+            u8,
+            md,
+            "---\nname: gen-test\ndescription: \"Gen \\\"test\\\" | tool\"\n---\n",
+        ),
+    );
     try contains(md, "**Read-only by default.**");
     try contains(md, "| `gen-test pane set-title` | `write` | Set a \\*title\\* |");
     try contains(md, "1024 items and 1 MiB");
@@ -164,16 +273,26 @@ test "gen: skill install writes, no-ops, conflicts, replaces and refuses symlink
     try t.expectEqualStrings("two", buf[0..3]);
     // A symlink below the resolved root is refused, not followed.
     const link = try std.fs.path.join(a, &.{ root, "linked" });
-    try t.expectEqual(@as(c_int, 0), std.c.symlink(try a.dupeSentinel(u8, dir, 0), try a.dupeSentinel(u8, link, 0)));
+    try t.expectEqual(
+        @as(c_int, 0),
+        std.c.symlink(try a.dupeSentinel(u8, dir, 0), try a.dupeSentinel(u8, link, 0)),
+    );
     try t.expectError(error.Symlink, cli.skill.install(a, link, "three", true));
 }
 
 const Fixed = struct {
     status: cli.doctor.Status,
+
     pub fn run(self: *Fixed, r: *cli.doctor.Report) anyerror!void {
-        try r.add("fixed.check", self.status, "fixed", try r.command("ls -ld -- {s}", "/tmp/a dir"));
+        try r.add(
+            "fixed.check",
+            self.status,
+            "fixed",
+            try r.command("ls -ld -- {s}", "/tmp/a dir"),
+        );
     }
 };
+
 const Broken = struct {
     pub fn run(_: *Broken, _: *cli.doctor.Report) anyerror!void {
         return error.Boom;
@@ -196,6 +315,44 @@ test "gen: doctor status, quoted fixes and failing checks" {
     try t.expectError(error.Boom, checks[1].vtable.run(checks[1].ptr, &report));
 }
 
+test "gen: doctor skip and why pass the verb schema and reach parseDoctor" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var report: cli.doctor.Report = .{ .arena = a, .tool = "gen-test" };
+    try report.add("plain.check", .ok, "fine", "true");
+    try report.addWhy(
+        "harness.opencode",
+        .skip,
+        "opencode not on PATH",
+        "optional harness",
+        "command -v opencode",
+    );
+
+    try t.expectEqual(@as(u8, 0), report.status()); // skip never fails
+    const bytes = try proto.json.omitNull(
+        a,
+        .{ .status = report.status(), .checks = report.results.items },
+    );
+
+    var value = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    var path: proto.schema.Path = .{ .gpa = a };
+    try t.expect(
+        try proto.schema.validateValue(
+            a,
+            cli.shared.remote[0].result,
+            &value,
+            &path,
+            false,
+        ) == null,
+    );
+
+    const items = try cli.screens.parseDoctor(a, value);
+    try t.expect(items[0].why == null);
+    try t.expectEqual(cli.screens.Mark.skip, items[1].status);
+    try t.expectEqualStrings("optional harness", items[1].why.?);
+}
+
 test "gen: doctor lists process principals only to those who see the whole tree" {
     const g = proto.grants;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -204,13 +361,38 @@ test "gen: doctor lists process principals only to those who see the whole tree"
     defer reg.deinit();
     const now = g.nowSeconds();
     const human: g.Identity = .{ .principal = g.owner };
-    const bound = try reg.issueChild(human, .{ .kind = .process, .root = (try proto.process.stat(std.c.getpid())).ref, .grants = &.{.{ .right = .read, .scope = "*" }}, .label = "secret-label" }, now);
+    const bound = try reg.issueChild(
+        human,
+        .{
+            .kind = .process,
+            .root = (try proto.process.stat(std.c.getpid())).ref,
+            .grants = &.{.{ .right = .read, .scope = "*" }},
+            .label = "secret-label",
+        },
+        now,
+    );
+
     defer t.allocator.free(bound.token);
-    const narrow = try reg.issueChild(human, .{ .grants = &.{.{ .right = .read, .scope = "agent:nonexistent" }} }, now);
+    const narrow = try reg.issueChild(
+        human,
+        .{ .grants = &.{.{ .right = .read, .scope = "agent:nonexistent" }} },
+        now,
+    );
+
     defer t.allocator.free(narrow.token);
-    const wide = try reg.issueChild(human, .{ .grants = &.{.{ .right = .read, .scope = "*" }} }, now);
+    const wide = try reg.issueChild(
+        human,
+        .{ .grants = &.{.{ .right = .read, .scope = "*" }} },
+        now,
+    );
+
     defer t.allocator.free(wide.token);
-    const admin = try reg.issueChild(human, .{ .grants = &.{.{ .right = .admin, .scope = "*" }} }, now);
+    const admin = try reg.issueChild(
+        human,
+        .{ .grants = &.{.{ .right = .admin, .scope = "*" }} },
+        now,
+    );
+
     defer t.allocator.free(admin.token);
     for ([_]struct { who: g.Identity, listed: bool }{
         .{ .who = .{}, .listed = false },
@@ -223,6 +405,9 @@ test "gen: doctor lists process principals only to those who see the whole tree"
         var report: cli.doctor.Report = .{ .arena = arena.allocator(), .tool = "gen-test" };
         try cli.doctor.processPrincipals(&report, &reg, case.who, "gen-test");
         try t.expectEqual(case.listed, report.results.items.len == 1);
-        if (case.listed) try t.expect(std.mem.indexOf(u8, report.results.items[0].message, "secret-label") != null);
+        if (case.listed)
+            try t.expect(
+                std.mem.indexOf(u8, report.results.items[0].message, "secret-label") != null,
+            );
     }
 }

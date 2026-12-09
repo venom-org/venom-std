@@ -13,12 +13,13 @@
 //!
 //! little-endian, with names strictly ascending. Names are not secret but are
 //! encrypted anyway, so the file reveals only its size.
+
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Aead = std.crypto.aead.chacha_poly.ChaCha20Poly1305;
 const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
-const reference = @import("reference.zig");
+const reference = @import("cfg").reference;
 
 pub const key_length = 32;
 pub const magic = "VNMSEC01";
@@ -83,7 +84,8 @@ pub const Key = struct {
         if (st.size != key_length) return error.InvalidKeyfile;
         var key: Key = undefined;
         errdefer key.wipe();
-        if (try file.readPositionalAll(io, &key.bytes, 0) != key_length) return error.InvalidKeyfile;
+        if (try file.readPositionalAll(io, &key.bytes, 0) != key_length)
+            return error.InvalidKeyfile;
         return key;
     }
 
@@ -91,7 +93,11 @@ pub const Key = struct {
         var key: Key = undefined;
         try io.randomSecure(&key.bytes);
         errdefer key.wipe();
-        const file = try dir.createFile(io, sub_path, .{ .exclusive = true, .permissions = private });
+        const file = try dir.createFile(
+            io,
+            sub_path,
+            .{ .exclusive = true, .permissions = private },
+        );
         defer file.close(io);
         errdefer dir.deleteFile(io, sub_path) catch {};
         // umask can only clear bits, but make the mode explicit regardless.
@@ -121,21 +127,36 @@ pub fn seal(gpa: Allocator, io: Io, key: *const Key, plaintext: []const u8) ![]u
     var subkey = deriveSubkey(key, header[magic.len..][0..salt_length]);
     defer std.crypto.secureZero(u8, &subkey);
     const tag = blob[header_length + plaintext.len ..][0..Aead.tag_length];
-    Aead.encrypt(blob[header_length..][0..plaintext.len], tag, plaintext, header, header[magic.len + salt_length ..][0..Aead.nonce_length].*, subkey);
+    Aead.encrypt(
+        blob[header_length..][0..plaintext.len],
+        tag,
+        plaintext,
+        header,
+        header[magic.len + salt_length ..][0..Aead.nonce_length].*,
+        subkey,
+    );
     return blob;
 }
 
 /// Decrypts a store-file blob. The caller must `secureZero` and free the
 /// returned plaintext.
 pub fn unseal(gpa: Allocator, key: *const Key, blob: []const u8) ![]u8 {
-    if (blob.len < header_length + Aead.tag_length or !std.mem.eql(u8, blob[0..magic.len], magic)) return error.InvalidStore;
+    if (blob.len < header_length + Aead.tag_length or !std.mem.eql(u8, blob[0..magic.len], magic))
+        return error.InvalidStore;
     const header = blob[0..header_length];
     const body = blob[header_length .. blob.len - Aead.tag_length];
     var subkey = deriveSubkey(key, header[magic.len..][0..salt_length]);
     defer std.crypto.secureZero(u8, &subkey);
     const plaintext = try gpa.alloc(u8, body.len);
     errdefer gpa.free(plaintext);
-    Aead.decrypt(plaintext, body, blob[blob.len - Aead.tag_length ..][0..Aead.tag_length].*, header, header[magic.len + salt_length ..][0..Aead.nonce_length].*, subkey) catch {
+    Aead.decrypt(
+        plaintext,
+        body,
+        blob[blob.len - Aead.tag_length ..][0..Aead.tag_length].*,
+        header,
+        header[magic.len + salt_length ..][0..Aead.nonce_length].*,
+        subkey,
+    ) catch {
         std.crypto.secureZero(u8, plaintext);
         return error.AuthenticationFailed;
     };
@@ -172,9 +193,20 @@ pub const Store = struct {
     /// Opens the store with an explicit key (e.g. from an OS keyring). The
     /// store takes ownership of `key` and wipes it on `deinit`.
     pub fn openWithKey(gpa: Allocator, io: Io, dir: Io.Dir, sub_path: []const u8, key: Key) !Store {
-        var self: Store = .{ .gpa = gpa, .io = io, .dir = dir, .path = try gpa.dupe(u8, sub_path), .key = key };
+        var self: Store = .{
+            .gpa = gpa,
+            .io = io,
+            .dir = dir,
+            .path = try gpa.dupe(u8, sub_path),
+            .key = key,
+        };
         errdefer self.deinit();
-        const blob = dir.readFileAlloc(io, sub_path, gpa, .limited(max_file)) catch |err| switch (err) {
+        const blob = dir.readFileAlloc(
+            io,
+            sub_path,
+            gpa,
+            .limited(max_file),
+        ) catch |err| switch (err) {
             error.FileNotFound => return self,
             else => return err,
         };
@@ -211,7 +243,12 @@ pub const Store = struct {
     /// `secret` under a new random name and returns its reference,
     /// `secret:cfg-<32 hex>`, allocated with `a`. It never overwrites an
     /// existing entry. `key`, the config path, is not part of the name.
-    pub fn put(self: *Store, a: Allocator, key: []const u8, secret: []const u8) anyerror![]const u8 {
+    pub fn put(
+        self: *Store,
+        a: Allocator,
+        key: []const u8,
+        secret: []const u8,
+    ) anyerror![]const u8 {
         _ = key;
         var name: [4 + 32]u8 = undefined;
         while (true) {
@@ -271,7 +308,8 @@ pub const Store = struct {
 
     fn find(self: *const Store, name: []const u8) ?usize {
         const at = self.lowerBound(name);
-        if (at < self.entries.items.len and std.mem.eql(u8, self.entries.items[at].name, name)) return at;
+        if (at < self.entries.items.len and std.mem.eql(u8, self.entries.items[at].name, name))
+            return at;
         return null;
     }
 
@@ -293,7 +331,11 @@ pub const Store = struct {
         defer wipeFree(self.gpa, plaintext);
         const blob = try seal(self.gpa, self.io, &self.key, plaintext);
         defer self.gpa.free(blob);
-        var atomic = try self.dir.createFileAtomic(self.io, self.path, .{ .permissions = private, .replace = true });
+        var atomic = try self.dir.createFileAtomic(
+            self.io,
+            self.path,
+            .{ .permissions = private, .replace = true },
+        );
         defer atomic.deinit(self.io);
         try atomic.file.writeStreamingAll(self.io, blob);
         try atomic.file.sync(self.io);
@@ -329,7 +371,9 @@ pub const Store = struct {
             const name = try readBytes(bytes, &r, try readInt(u16, bytes, &r));
             const value = try readBytes(bytes, &r, try readInt(u32, bytes, &r));
             if (!validName(name) or value.len > max_value) return error.InvalidStore;
-            if (self.entries.items.len > 0 and std.mem.order(u8, self.entries.getLast().name, name) != .lt) return error.InvalidStore;
+            if (self.entries.items.len > 0 and
+                std.mem.order(u8, self.entries.getLast().name, name) != .lt)
+                return error.InvalidStore;
             const owned_name = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(owned_name);
             const owned_value = try self.gpa.dupe(u8, value);

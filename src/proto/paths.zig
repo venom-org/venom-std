@@ -1,10 +1,13 @@
 //! Canonical destination paths, including not-yet-created leaves. Handlers must
 //! create the checked destination with O_NOFOLLOW (prefer openat on its parent).
+
 const std = @import("std");
 const os = @import("os.zig");
 extern "c" fn realpath([*:0]const u8, [*]u8) ?[*:0]u8;
+
 pub fn canonical(a: std.mem.Allocator, path: []const u8) ![]const u8 {
-    if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+    if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null)
+        return error.InvalidPath;
     const z = try a.dupeSentinel(u8, path, 0);
     defer a.free(z);
     var buf: [4096]u8 = undefined;
@@ -32,8 +35,19 @@ pub fn canonical(a: std.mem.Allocator, path: []const u8) ![]const u8 {
     if (os.c.errno(@as(c_int, -1)) != .NOENT) return error.InvalidPath;
     return joined;
 }
-pub fn authorize(a: std.mem.Allocator, reg: *const @import("grants.zig").Registry, identity: @import("grants.zig").Identity, right: @import("grants.zig").Right, path: []const u8, now: i64) ![]const u8 {
-    const resolved = canonical(a, path) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Denied;
+
+pub fn authorize(
+    a: std.mem.Allocator,
+    reg: *const @import("grants.zig").Registry,
+    identity: @import("grants.zig").Identity,
+    right: @import("grants.zig").Right,
+    path: []const u8,
+    now: i64,
+) ![]const u8 {
+    const resolved = canonical(a, path) catch |err| return if (err == error.OutOfMemory)
+        error.OutOfMemory
+    else
+        error.Denied;
     errdefer a.free(resolved);
     try reg.authorize(identity, right, .{ .kind = "path", .id = resolved }, now);
     return resolved;

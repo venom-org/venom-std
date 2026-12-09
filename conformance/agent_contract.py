@@ -43,7 +43,7 @@ venom-echo.json for a complete example):
                 `data.fix` and the `message`. Each defaults to the shared
                 runtime's: fix "<tool> serve", message "No daemon at the
                 selected socket" (venom: a fix that starts nothing)
-    defaults    ZON text (optional) written to $XDG_CONFIG_DIRS/<tool>/defaults.zon
+    defaults    JSON text (optional) written to $XDG_CONFIG_DIRS/<tool>/defaults.json
                 before the daemon starts, for a product whose shipped default
                 is outside what the contract covers (venomx: grants.isolation)
 
@@ -126,12 +126,12 @@ class Product:
         base.update(isolated_env(self.root, self.home))
         self.env = base
         self.owner = dict(base, **{self.token_var: "@owner"})
-        self.config_file = self.root / "config" / self.tool / "config.zon"
+        self.config_file = self.root / "config" / self.tool / "config.json"
         # Optional distribution defaults (the cfg `defaults` layer), so a product
         # whose shipped default differs can be tested in the mode the contract
         # covers, e.g. venomx with `grants.isolation = true`.
         if profile.get("defaults"):
-            seeded = self.root / "xdg" / self.tool / "defaults.zon"
+            seeded = self.root / "xdg" / self.tool / "defaults.json"
             seeded.parent.mkdir(parents=True, exist_ok=True)
             seeded.write_text(profile["defaults"] + "\n")
         self.daemon = None
@@ -538,7 +538,8 @@ def check_config(p):
     assert p.json(*obs["args"]) == obs["after"]
     assert p.json("config", "reload", env=p.owner)["changed"] is False
     before = p.config_file.read_bytes()
-    for value in ("@import(\"x.zig\")", ".{ .unterminated = "):
+    # Quoted, so no key type takes them as plain text.
+    for value in ('"unterminated', '"a" "b"'):
         assert p.error("config", "set", f"--key={cfg['key']}", f"--value={value}", code=2, env=p.owner)["code"].startswith("invalid_params")
     assert p.error("config", "set", "--key=conformance_no_such_key", "--value=1", code=2, env=p.owner)["code"].startswith("invalid_params")
     assert p.config_file.read_bytes() == before, "failed set changed the file"
@@ -547,7 +548,7 @@ def check_config(p):
         assert p.json("config", "get", f"--key={cfg['secret_key']}")["content"] == '"<redacted>"'
         assert json.loads(p.json("config", "schema")["content"])["properties"][cfg["secret_key"]].get("writeOnly") is True
     # A broken file fails check and reload, and the active snapshot survives.
-    p.config_file.write_text(".{ .broken = ")
+    p.config_file.write_text('{ "broken": ')
     assert p.error("config", "check", code=2)["code"].startswith("invalid_params")
     assert p.error("config", "reload", code=2, env=p.owner)["code"].startswith("invalid_params")
     assert p.json(*obs["args"]) == obs["after"]
@@ -560,16 +561,18 @@ def check_config(p):
 
 
 def check_doctor(p):
-    """doctor ok/warn/fail reports, digest skew, runnable fixes, no-daemon error."""
+    """doctor ok/warn/fail/skip reports, digest skew, runnable fixes, no-daemon error."""
     report = p.json("doctor")
     assert report["status"] == 0, report
     ids = [c["id"] for c in report["checks"]]
     assert "config.valid" in ids and any(i.startswith("runtime.") for i in ids), ids
     for c in report["checks"]:
-        assert set(c) == {"id", "status", "message", "fix"} and c["status"] in ("ok", "warn", "fail") and c["fix"], c
+        assert {"id", "status", "message", "fix"} <= set(c) <= {"id", "status", "message", "fix", "why"} and c["status"] in ("ok", "warn", "fail", "skip") and c["fix"], c
         assert subprocess.run(["sh", "-n", "-c", c["fix"]], capture_output=True).returncode == 0, f"fix is not POSIX sh: {c['fix']}"
+    # The human report's layout is the product's; the suite checks only
+    # that it is text, not JSON, and names the checks that need attention.
     human = p.run("doctor", json_flag=False).stdout
-    assert "[ok] config.valid" in human and "fix: " in human, human
+    assert human.strip() and human.endswith("\n") and not human.lstrip().startswith("{"), human
     # Schema skew: the CLI supplies its own complete-schema digest,
     # which matches the one hello advertises; a stale one is a warning only.
     with sockets.socket(sockets.AF_UNIX) as raw:
@@ -588,19 +591,21 @@ def check_doctor(p):
     warned = [c for c in skew["checks"] if c["status"] != "ok"]
     assert [(c["id"], c["status"]) for c in warned] == [("schema.digest", "warn")], warned
     assert stale in warned[0]["message"] and advertised in warned[0]["message"], warned
-    assert "[warn] schema.digest" in p.run("doctor", f"--client-schema={stale}", json_flag=False).stdout
+    human = p.run("doctor", f"--client-schema={stale}", json_flag=False).stdout
+    assert "schema.digest" in human and not human.lstrip().startswith("{"), human
     mcp = p.tool_call("doctor", {"client_schema": stale})
     assert mcp["isError"] is False and mcp["structuredContent"]["result"]["status"] == 0, mcp
     # A failing check: status 1, exit 1 through the result exit policy.
     saved = p.config_file.read_bytes() if p.config_file.exists() else None
     p.config_file.parent.mkdir(parents=True, exist_ok=True)
-    p.config_file.write_text(".{ .broken = ")
+    p.config_file.write_text('{ "broken": ')
     try:
         bad = p.json("doctor", code=1, result_exit=True)
         assert bad["status"] == 1, bad
         failing = [c for c in bad["checks"] if c["status"] == "fail"]
         assert [c["id"] for c in failing] == ["config.valid"], failing
-        assert "[fail] config.valid" in p.run("doctor", json_flag=False, code=1).stdout
+        human = p.run("doctor", json_flag=False, code=1).stdout
+        assert "config.valid" in human and not human.lstrip().startswith("{"), human
         # MCP returns the report as data.
         mcp = p.tool_call("doctor", {})
         assert mcp["isError"] is False and mcp["structuredContent"]["result"]["status"] == 1, mcp

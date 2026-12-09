@@ -3,6 +3,7 @@
 //! choices) and a small engine that walks the words already typed. They
 //! never contact the daemon, run handlers or complete plain string values;
 //! only the global `--socket` completes file names.
+
 const std = @import("std");
 const proto = @import("proto");
 const docs = @import("docs.zig");
@@ -20,6 +21,7 @@ fn kind(t: s.Type) []const u8 {
         else => "value",
     };
 }
+
 const globals = "'json switch' 'socket path' 'help switch'";
 
 const Tree = struct {
@@ -32,11 +34,13 @@ const Tree = struct {
         try self.nodes.append(a, .{ .path = path, .children = .empty });
         return &self.nodes.items[self.nodes.items.len - 1].children;
     }
+
     fn child(self: *Tree, a: Allocator, path: []const u8, token: []const u8) !void {
         const children = try self.node(a, path);
         for (children.items) |c| if (std.mem.eql(u8, c, token)) return;
         try children.append(a, token);
     }
+
     fn build(a: Allocator, verbs: []const s.Verb) !Tree {
         var tree: Tree = .{};
         _ = try tree.node(a, "");
@@ -54,7 +58,11 @@ const Tree = struct {
             }
         }
         // Exact dotted wire spellings are accepted as one root token.
-        for (verbs) |v| if (std.mem.indexOfAny(u8, v.name, "._") != null) try tree.child(a, "", v.name);
+        for (verbs) |v| if (std.mem.indexOfAny(
+            u8,
+            v.name,
+            "._",
+        ) != null) try tree.child(a, "", v.name);
         return tree;
     }
 };
@@ -78,7 +86,10 @@ fn tables(comptime G: type, a: Allocator, w: W, prefix: []const u8, posix: bool)
     const end_fn: []const u8 = if (posix) "}\n" else "end\n";
     const end_arm: []const u8 = if (posix) ";;\n" else "\n";
 
-    try w.print("{s}{s}_children{s}", .{ if (posix) "" else "function ", prefix, if (posix) "() {\n" else "\n" });
+    try w.print(
+        "{s}{s}_children{s}",
+        .{ if (posix) "" else "function ", prefix, if (posix) "() {\n" else "\n" },
+    );
     try w.writeAll(open_case);
     for (tree.nodes.items) |n| {
         if (n.children.items.len == 0) continue;
@@ -94,7 +105,10 @@ fn tables(comptime G: type, a: Allocator, w: W, prefix: []const u8, posix: bool)
     try w.writeAll(close_case);
     try w.writeAll(end_fn);
 
-    try w.print("{s}{s}_flags{s}", .{ if (posix) "" else "function ", prefix, if (posix) "() {\n" else "\n" });
+    try w.print(
+        "{s}{s}_flags{s}",
+        .{ if (posix) "" else "function ", prefix, if (posix) "() {\n" else "\n" },
+    );
     try w.writeAll(open_case);
     for (G.verbs) |v| {
         if (v.params.len == 0) continue;
@@ -116,7 +130,14 @@ fn tables(comptime G: type, a: Allocator, w: W, prefix: []const u8, posix: bool)
     try w.print("    printf '%s\\n' {s}\n", .{globals});
     try w.writeAll(end_fn);
 
-    try w.print("{s}{s}_choices{s}", .{ if (posix) "" else "function ", prefix, if (posix) "() {\n    case $1/$2 in\n" else "\n    switch \"$argv[1]/$argv[2]\"\n" });
+    try w.print(
+        "{s}{s}_choices{s}",
+        .{
+            if (posix) "" else "function ",
+            prefix,
+            if (posix) "() {\n    case $1/$2 in\n" else "\n    switch \"$argv[1]/$argv[2]\"\n",
+        },
+    );
     for (G.verbs) |v| for (v.params) |p| if (p.type.choices) |choices| {
         var key: std.Io.Writer.Allocating = .init(a);
         try docs.canonical(&key.writer, v.name);
@@ -156,6 +177,7 @@ fn posixWalk(w: W, prefix: []const u8, words_expr: []const u8) !void {
         \\
     , .{ prefix, words_expr });
 }
+
 fn posixKind(w: W, prefix: []const u8) !void {
     try w.print(
         \\{0s}_kind() {{
@@ -167,7 +189,12 @@ fn posixKind(w: W, prefix: []const u8) !void {
 }
 
 fn writeBash(comptime G: type, a: Allocator, w: W, prefix: []const u8) !void {
-    try w.print("# bash completion for {s}; generated from its verb schema.\n# Load with: source <({s} completions --shell bash)\n", .{ G.schema.tool, G.schema.tool });
+    try w.print(
+        "# bash completion for {s}; generated from its verb schema.\n# Load with: source <({s} " ++
+            "completions --shell bash)\n",
+        .{ G.schema.tool, G.schema.tool },
+    );
+
     try tables(G, a, w, prefix, true);
     try posixKind(w, prefix);
     try w.print(
@@ -178,6 +205,7 @@ fn writeBash(comptime G: type, a: Allocator, w: W, prefix: []const u8) !void {
         \\    if [[ -n $line && $line != *[[:space:]] ]]; then cur=${{words[-1]}}; unset 'words[-1]'; fi
         \\
     , .{prefix});
+
     try posixWalk(w, prefix, "\"${words[@]:1}\"");
     try w.print(
         \\    COMPREPLY=()
@@ -210,7 +238,12 @@ fn writeBash(comptime G: type, a: Allocator, w: W, prefix: []const u8) !void {
 }
 
 fn writeZsh(comptime G: type, a: Allocator, w: W, prefix: []const u8) !void {
-    try w.print("#compdef {s}\n# zsh completion for {s}; generated from its verb schema.\n# Load with: source <({s} completions --shell zsh), or save as _{s} in $fpath.\n", .{ G.schema.tool, G.schema.tool, G.schema.tool, G.schema.tool });
+    try w.print(
+        "#compdef {s}\n# zsh completion for {s}; generated from its verb schema.\n# Load with: " ++
+            "source <({s} completions --shell zsh), or save as _{s} in $fpath.\n",
+        .{ G.schema.tool, G.schema.tool, G.schema.tool, G.schema.tool },
+    );
+
     try tables(G, a, w, prefix, true);
     try posixKind(w, prefix);
     try w.print(
@@ -219,6 +252,7 @@ fn writeZsh(comptime G: type, a: Allocator, w: W, prefix: []const u8) !void {
         \\    local -a cands
         \\
     , .{prefix});
+
     try posixWalk(w, prefix, "\"${(@)words[2,CURRENT-1]}\"");
     try w.print(
         \\    if [[ -n $expect ]]; then
@@ -250,7 +284,12 @@ fn writeZsh(comptime G: type, a: Allocator, w: W, prefix: []const u8) !void {
 }
 
 fn writeFish(comptime G: type, a: Allocator, w: W, prefix: []const u8) !void {
-    try w.print("# fish completion for {s}; generated from its verb schema.\n# Load with: {s} completions --shell fish | source\n", .{ G.schema.tool, G.schema.tool });
+    try w.print(
+        "# fish completion for {s}; generated from its verb schema.\n# Load with: {s} " ++
+            "completions --shell fish | source\n",
+        .{ G.schema.tool, G.schema.tool },
+    );
+
     try tables(G, a, w, prefix, false);
     try w.print(
         \\function {0s}_kind

@@ -6,7 +6,7 @@
 //!
 //! Config refers to a secret with one convention, the string
 //! `secret:<name>` (`reference`), in a `cfg` secret field:
-//! `.api_key = "secret:anthropic"`. Store the value with `secrets.set`, or
+//! `"api_key": "secret:anthropic"`. Store the value with `secrets.set`, or
 //! pass `cfg.SecretStore.init(&store)` so `config set` stores plaintext here
 //! under a fresh `cfg-<hex>` name and persists only the reference. Resolve
 //! references with `Store.resolve`.
@@ -14,7 +14,8 @@
 //! A product adds the verbs to its schema and binds the handlers:
 //!
 //! ```zig
-//! const App = cli.Generator(.{ ..., .verbs = input.verbs ++ secrets.manifest });
+//! const model = cli.manifest.normalize(.{ ..., .verbs = input.verbs ++ secrets.manifest });
+//! const App = cli.WithBootstrap(model, &.{}, .{});
 //! var store = try secrets.Store.open(gpa, io, data_dir, .{});
 //! defer store.deinit();
 //! var handlers: secrets.Handlers = .init(&store);
@@ -29,7 +30,7 @@ const verbs = @import("verbs.zig");
 pub const Store = store.Store;
 pub const Key = store.Key;
 pub const Error = store.Error;
-pub const reference = @import("reference.zig");
+pub const reference = @import("cfg").reference;
 pub const validName = reference.validName;
 pub const seal = store.seal;
 pub const unseal = store.unseal;
@@ -45,5 +46,4 @@ pub const Handlers = verbs.Handlers;
 
 test {
     _ = @import("tests.zig");
-    _ = reference;
 }

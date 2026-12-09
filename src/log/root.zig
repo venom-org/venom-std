@@ -11,12 +11,14 @@
 //! one compact JSON object per line
 //! (`{"ts":"...","level":"info","source":"venom-echo","msg":"listening","socket":"/run/...","pid":42}`).
 //!
-//! Levels come from `Config`, a plain struct that decodes from ZON so it can
+//! Levels come from `Config`, a plain struct that decodes from JSON so it can
 //! sit inside a tool's config; `setConfig` applies a reloaded config at run
 //! time. A logger is safe to share between threads. Records are formatted into
 //! a fixed buffer (no allocation on the logging path) and appended to the file
 //! with a single `write`, so concurrent writers never interleave lines.
+
 const std = @import("std");
+const sys = @import("sys");
 const c = std.c;
 
 pub const Level = enum(u8) {
@@ -27,7 +29,14 @@ pub const Level = enum(u8) {
 
     /// `error`, `warn`, `info` or `debug` (also `err`/`warning`).
     pub fn parse(text: []const u8) ?Level {
-        const names = .{ .{ "error", Level.err }, .{ "err", Level.err }, .{ "warn", Level.warn }, .{ "warning", Level.warn }, .{ "info", Level.info }, .{ "debug", Level.debug } };
+        const names = .{
+            .{ "error", Level.err },
+            .{ "err", Level.err },
+            .{ "warn", Level.warn },
+            .{ "warning", Level.warn },
+            .{ "info", Level.info },
+            .{ "debug", Level.debug },
+        };
         inline for (names) |n| if (std.ascii.eqlIgnoreCase(text, n[0])) return n[1];
         return null;
     }
@@ -126,12 +135,15 @@ pub const Logger = struct {
     pub fn err(self: *Logger, msg: []const u8, fields: anytype) void {
         self.log(.err, msg, fields);
     }
+
     pub fn warn(self: *Logger, msg: []const u8, fields: anytype) void {
         self.log(.warn, msg, fields);
     }
+
     pub fn info(self: *Logger, msg: []const u8, fields: anytype) void {
         self.log(.info, msg, fields);
     }
+
     pub fn debug(self: *Logger, msg: []const u8, fields: anytype) void {
         self.log(.debug, msg, fields);
     }
@@ -146,14 +158,31 @@ pub const Logger = struct {
         _ = c.pthread_mutex_lock(&self.mutex);
         defer _ = c.pthread_mutex_unlock(&self.mutex);
         if (to_stderr) {
-            const line = render(&buf, self.stderr_format.load(.acquire), ts, level, self.source, msg, fields);
+            const line = render(
+                &buf,
+                self.stderr_format.load(.acquire),
+                ts,
+                level,
+                self.source,
+                msg,
+                fields,
+            );
             const w = self.stderr.?;
             w.writeAll(line) catch {};
             w.flush() catch {};
         }
+
         if (self.file) |fd| {
-            const line = render(&buf, self.file_format.load(.acquire), ts, level, self.source, msg, fields);
-            writeAll(fd, line);
+            const line = render(
+                &buf,
+                self.file_format.load(.acquire),
+                ts,
+                level,
+                self.source,
+                msg,
+                fields,
+            );
+            sys.fs.writeAll(fd, line) catch {};
         }
     }
 };
@@ -162,50 +191,32 @@ pub const Logger = struct {
 /// symlink at the leaf. Missing parent directories are created with mode 0700.
 pub fn openFile(gpa: std.mem.Allocator, path: []const u8) !c.fd_t {
     if (!std.fs.path.isAbsolute(path)) return error.InvalidPath;
-    try makeDirs(gpa, std.fs.path.dirname(path) orelse return error.InvalidPath);
+    const dir = std.fs.path.dirname(path) orelse return error.InvalidPath;
+    sys.fs.makeDirs(dir, 0o700) catch return error.MakeDirFailed;
     const z = try gpa.dupeSentinel(u8, path, 0);
     defer gpa.free(z);
-    const fd = c.open(z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+    const fd = c.open(
+        z,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NOFOLLOW = true, .CLOEXEC = true },
+        @as(c.mode_t, 0o600),
+    );
     if (fd < 0) return error.OpenFailed;
     return fd;
 }
 
-/// `mkdir -p` with mode 0700 for components that do not exist yet.
-pub fn makeDirs(gpa: std.mem.Allocator, dir: []const u8) !void {
-    const z = try gpa.dupeSentinel(u8, dir, 0);
-    defer gpa.free(z);
-    var i: usize = 1;
-    while (i <= z.len) : (i += 1) {
-        if (i != z.len and z[i] != '/') continue;
-        const saved = z[i];
-        z[i] = 0;
-        defer z[i] = saved;
-        if (c.mkdir(z[0..i :0], 0o700) != 0 and c.errno(@as(c_int, -1)) != .EXIST) return error.MakeDirFailed;
-    }
-}
-
-pub fn realtimeMs() i64 {
-    var ts: c.timespec = undefined;
-    if (c.clock_gettime(c.CLOCK.REALTIME, &ts) != 0) return 0;
-    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
-}
-
-fn writeAll(fd: c.fd_t, bytes: []const u8) void {
-    var rest = bytes;
-    while (rest.len > 0) {
-        const n = c.write(fd, rest.ptr, rest.len);
-        if (n < 0) {
-            if (c.errno(n) == .INTR) continue;
-            return;
-        }
-        if (n == 0) return;
-        rest = rest[@intCast(n)..];
-    }
-}
+pub const realtimeMs = sys.clock.realtimeMs;
 
 /// Renders one record, newline included, into `buf`. A record that does not
 /// fit is cut and ends with `…\n`.
-pub fn render(buf: []u8, format: Format, ts_ms: i64, level: Level, source: []const u8, msg: []const u8, fields: anytype) []const u8 {
+pub fn render(
+    buf: []u8,
+    format: Format,
+    ts_ms: i64,
+    level: Level,
+    source: []const u8,
+    msg: []const u8,
+    fields: anytype,
+) []const u8 {
     std.debug.assert(buf.len >= 16);
     var w: std.Io.Writer = .fixed(buf[0 .. buf.len - 4]);
     const ok = switch (format) {
@@ -232,7 +243,14 @@ fn renderText(w: *std.Io.Writer, ts_ms: i64, level: Level, msg: []const u8, fiel
     }
 }
 
-fn renderJson(w: *std.Io.Writer, ts_ms: i64, level: Level, source: []const u8, msg: []const u8, fields: anytype) !void {
+fn renderJson(
+    w: *std.Io.Writer,
+    ts_ms: i64,
+    level: Level,
+    source: []const u8,
+    msg: []const u8,
+    fields: anytype,
+) !void {
     try w.writeAll("{\"ts\":\"");
     try timestamp(w, ts_ms);
     try w.print("\",\"level\":\"{s}\",\"source\":", .{level.name()});
@@ -241,7 +259,8 @@ fn renderJson(w: *std.Io.Writer, ts_ms: i64, level: Level, source: []const u8, m
     try std.json.Stringify.encodeJsonString(msg, .{}, w);
     inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |key| {
         comptime for (.{ "ts", "level", "source", "msg" }) |reserved| {
-            if (std.mem.eql(u8, key, reserved)) @compileError("log: field name '" ++ key ++ "' is reserved");
+            if (std.mem.eql(u8, key, reserved))
+                @compileError("log: field name '" ++ key ++ "' is reserved");
         };
         try w.writeAll(",");
         try std.json.Stringify.encodeJsonString(key, .{}, w);
@@ -303,7 +322,8 @@ fn textString(w: *std.Io.Writer, s: []const u8, quote_if_needed: bool) !void {
     } else false;
     if (quote_if_needed and needs) return std.json.Stringify.encodeJsonString(s, .{}, w);
     for (s) |ch| {
-        if (ch == '\n') try w.writeAll("\\n") else if (ch < ' ' or ch == 0x7f) try w.print("\\x{x:0>2}", .{ch}) else try w.writeByte(ch);
+        if (ch == '\n') try w.writeAll("\\n") else if (ch < ' ' or
+            ch == 0x7f) try w.print("\\x{x:0>2}", .{ch}) else try w.writeByte(ch);
     }
 }
 
@@ -312,7 +332,11 @@ fn jsonValue(w: *std.Io.Writer, value: anytype) !void {
     if (comptime isString(T)) return std.json.Stringify.encodeJsonString(value, .{}, w);
     switch (@typeInfo(T)) {
         .optional => return if (value) |v| jsonValue(w, v) else w.writeAll("null"),
-        .@"enum", .enum_literal => return std.json.Stringify.encodeJsonString(@tagName(value), .{}, w),
+        .@"enum", .enum_literal => return std.json.Stringify.encodeJsonString(
+            @tagName(value),
+            .{},
+            w,
+        ),
         .error_set => return std.json.Stringify.encodeJsonString(@errorName(value), .{}, w),
         .bool => return w.writeAll(if (value) "true" else "false"),
         .int, .comptime_int => return w.print("{d}", .{value}),
@@ -334,10 +358,45 @@ fn fixedClock() i64 {
 
 test "log: text and json rendering" {
     var buf: [max_record]u8 = undefined;
-    const text = render(&buf, .text, fixedClock(), .info, "venom-echo", "listening", .{ .socket = "/run/a b.sock", .pid = @as(u32, 42), .ok = true, .mode = .fast, .why = error.Timeout, .none = @as(?u8, null) });
-    try std.testing.expectEqualStrings("2025-11-06T21:44:22.123Z INFO  listening socket=\"/run/a b.sock\" pid=42 ok=true mode=fast why=Timeout none=null\n", text);
-    const json = render(&buf, .json, fixedClock(), .warn, "venom-echo", "say \"hi\"\n", .{ .n = 1.5, .s = "x" });
-    try std.testing.expectEqualStrings("{\"ts\":\"2025-11-06T21:44:22.123Z\",\"level\":\"warn\",\"source\":\"venom-echo\",\"msg\":\"say \\\"hi\\\"\\n\",\"n\":1.5,\"s\":\"x\"}\n", json);
+    const text = render(
+        &buf,
+        .text,
+        fixedClock(),
+        .info,
+        "venom-echo",
+        "listening",
+        .{
+            .socket = "/run/a b.sock",
+            .pid = @as(u32, 42),
+            .ok = true,
+            .mode = .fast,
+            .why = error.Timeout,
+            .none = @as(?u8, null),
+        },
+    );
+
+    try std.testing.expectEqualStrings(
+        "2025-11-06T21:44:22.123Z INFO  listening socket=\"/run/a b.sock\" pid=42 ok=true " ++
+            "mode=fast why=Timeout none=null\n",
+        text,
+    );
+
+    const json = render(
+        &buf,
+        .json,
+        fixedClock(),
+        .warn,
+        "venom-echo",
+        "say \"hi\"\n",
+        .{ .n = 1.5, .s = "x" },
+    );
+
+    try std.testing.expectEqualStrings(
+        "{\"ts\":\"2025-11-06T21:44:22.123Z\",\"level\":\"warn\",\"source\":\"venom-echo\"," ++
+            "\"msg\":\"say \\\"hi\\\"\\n\",\"n\":1.5,\"s\":\"x\"}\n",
+        json,
+    );
+
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("say \"hi\"\n", parsed.value.object.get("msg").?.string);
@@ -356,7 +415,14 @@ test "log: oversized records are cut, not dropped" {
 test "log: levels filter per sink and reload at run time" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    var logger = Logger.init(.{ .source = "t", .stderr = &out.writer, .clock = fixedClock, .config = .{ .level = .info, .stderr_level = .warn } });
+    var logger = Logger.init(
+        .{
+            .source = "t",
+            .stderr = &out.writer,
+            .clock = fixedClock,
+            .config = .{ .level = .info, .stderr_level = .warn },
+        },
+    );
     defer logger.deinit();
     logger.info("quiet", .{});
     logger.warn("loud", .{ .n = 1 });
@@ -366,17 +432,25 @@ test "log: levels filter per sink and reload at run time" {
     logger.setConfig(.{ .level = .debug, .stderr_level = .debug, .stderr_format = .json });
     try std.testing.expect(logger.enabled(.debug));
     logger.debug("now", .{});
-    try std.testing.expectEqualStrings("{\"ts\":\"2025-11-06T21:44:22.123Z\",\"level\":\"debug\",\"source\":\"t\",\"msg\":\"now\"}\n", out.written());
+    try std.testing.expectEqualStrings(
+        "{\"ts\":\"2025-11-06T21:44:22.123Z\",\"level\":\"debug\",\"source\":\"t\"," ++
+            "\"msg\":\"now\"}\n",
+        out.written(),
+    );
 }
 
-test "log: Level.parse and Config from ZON" {
+test "log: Level.parse and Config from JSON" {
     try std.testing.expectEqual(Level.err, Level.parse("ERROR").?);
     try std.testing.expectEqual(Level.warn, Level.parse("warning").?);
     try std.testing.expectEqual(@as(?Level, null), Level.parse("loud"));
-    var diag: std.zon.parse.Diagnostics = undefined;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const config = try std.zon.parse.fromSlice(Config, .{ .gpa = std.testing.allocator, .arena = arena.allocator(), .source = ".{ .level = .debug, .file_format = .text }", .diagnostics = &diag });
+    const config = try std.json.parseFromSliceLeaky(
+        Config,
+        arena.allocator(),
+        "{ \"level\": \"debug\", \"file_format\": \"text\" }",
+        .{},
+    );
     try std.testing.expectEqual(Config{ .level = .debug, .file_format = .text }, config);
 }
 
@@ -385,7 +459,12 @@ test "log: file sink creates 0700 dirs and a 0600 append-only file" {
     var template = "/tmp/venom-log-test-XXXXXX".*;
     const dir = std.mem.span(mkdtemp(&template) orelse return error.SkipZigTest);
     defer {
-        const cmd = std.fmt.allocPrintSentinel(a, "{s}/state/venom/t/t.log", .{dir}, 0) catch unreachable;
+        const cmd = std.fmt.allocPrintSentinel(
+            a,
+            "{s}/state/venom/t/t.log",
+            .{dir},
+            0,
+        ) catch unreachable;
         defer a.free(cmd);
         _ = c.unlink(cmd);
         inline for (.{ "/state/venom/t", "/state/venom", "/state", "" }) |suffix| {
@@ -394,14 +473,18 @@ test "log: file sink creates 0700 dirs and a 0600 append-only file" {
             _ = c.rmdir(p);
         }
     }
+
     const path = try std.fmt.allocPrint(a, "{s}/state/venom/t/t.log", .{dir});
     defer a.free(path);
     for (0..2) |round| {
-        var logger = Logger.init(.{ .source = "t", .file = try openFile(a, path), .clock = fixedClock });
+        var logger = Logger.init(
+            .{ .source = "t", .file = try openFile(a, path), .clock = fixedClock },
+        );
         defer logger.deinit();
         logger.info("hello", .{ .round = round });
         logger.debug("dropped", .{});
     }
+
     const z = try a.dupeSentinel(u8, path, 0);
     defer a.free(z);
     const fd = c.open(z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
@@ -410,22 +493,36 @@ test "log: file sink creates 0700 dirs and a 0600 append-only file" {
     var content: [512]u8 = undefined;
     const n = c.read(fd, &content, content.len);
     try std.testing.expectEqualStrings(
-        "{\"ts\":\"2025-11-06T21:44:22.123Z\",\"level\":\"info\",\"source\":\"t\",\"msg\":\"hello\",\"round\":0}\n" ++
-            "{\"ts\":\"2025-11-06T21:44:22.123Z\",\"level\":\"info\",\"source\":\"t\",\"msg\":\"hello\",\"round\":1}\n",
+        "{\"ts\":\"2025-11-06T21:44:22.123Z\",\"level\":\"info\",\"source\":\"t\"," ++
+            "\"msg\":\"hello\",\"round\":0}\n" ++
+            "{\"ts\":\"2025-11-06T21:44:22.123Z\",\"level\":\"info\",\"source\":\"t\"," ++
+            "\"msg\":\"hello\",\"round\":1}\n",
         content[0..@intCast(n)],
     );
+
     if (@import("builtin").os.tag == .linux) {
         var st: std.os.linux.Statx = undefined;
-        try std.testing.expectEqual(@as(c_int, 0), c.statx(c.AT.FDCWD, z, 0, .{ .MODE = true }, &st));
+        try std.testing.expectEqual(
+            @as(c_int, 0),
+            c.statx(c.AT.FDCWD, z, 0, .{ .MODE = true }, &st),
+        );
         try std.testing.expectEqual(@as(u32, 0o600), @as(u32, st.mode) & 0o777);
     }
+
     try std.testing.expectError(error.InvalidPath, openFile(a, "relative.log"));
 }
 
 test "log: concurrent writers never interleave lines" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    var logger = Logger.init(.{ .source = "t", .stderr = &out.writer, .clock = fixedClock, .config = .{ .stderr_level = .info } });
+    var logger = Logger.init(
+        .{
+            .source = "t",
+            .stderr = &out.writer,
+            .clock = fixedClock,
+            .config = .{ .stderr_level = .info },
+        },
+    );
     const Worker = struct {
         fn run(l: *Logger, id: usize) void {
             for (0..200) |i| l.info("tick", .{ .worker = id, .i = i });
@@ -436,7 +533,9 @@ test "log: concurrent writers never interleave lines" {
     for (threads) |t| t.join();
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, out.written(), "\n"), '\n');
     var count: usize = 0;
-    while (lines.next()) |line| : (count += 1) try std.testing.expect(std.mem.startsWith(u8, line, "2025-11-06T21:44:22.123Z INFO  tick worker="));
+    while (lines.next()) |line| : (count += 1) try std.testing.expect(
+        std.mem.startsWith(u8, line, "2025-11-06T21:44:22.123Z INFO  tick worker="),
+    );
     try std.testing.expectEqual(@as(usize, 800), count);
 }
 

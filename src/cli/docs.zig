@@ -3,6 +3,7 @@
 //! wire-name order; fields, choices and examples keep declaration order.
 //! Every user-supplied string is escaped for its context (Markdown, roff,
 //! YAML or POSIX shell).
+
 const std = @import("std");
 const proto = @import("proto");
 const manifest = @import("manifest.zig");
@@ -13,6 +14,7 @@ const Allocator = std.mem.Allocator;
 // ------------------------------------------------------------------ names
 
 pub const Name = enum { canonical, flag, page, mcp };
+
 /// Writes a schema-validated name in one of its generated spellings:
 /// canonical `pane set-title`, flag `set-title`, man page `pane-set-title`
 /// or MCP `pane_dset__title`. `escape` selects roff output (`-` as `\-`).
@@ -35,9 +37,11 @@ pub fn name(w: W, text: []const u8, comptime as: Name, escape: bool) !void {
         for (out) |o| if (escape and o == '-') try w.writeAll("\\-") else try w.writeByte(o);
     }
 }
+
 pub fn canonical(w: W, text: []const u8) !void {
     return name(w, text, .canonical, false);
 }
+
 pub fn flag(w: W, text: []const u8) !void {
     return name(w, text, .flag, false);
 }
@@ -50,7 +54,9 @@ pub fn checkPageNames(comptime verbs: []const s.Verb) void {
             const nx: u8 = if (x == '.' or x == '_') '-' else x;
             const ny: u8 = if (y == '.' or y == '_') '-' else y;
             if (nx != ny) break;
-        } else @compileError("cli: man page name collision between '" ++ a.name ++ "' and '" ++ b.name ++ "'");
+        } else @compileError(
+            "cli: man page name collision between '" ++ a.name ++ "' and '" ++ b.name ++ "'",
+        );
     };
 }
 
@@ -62,6 +68,7 @@ pub fn markdown(w: W, text: []const u8) !void {
         try w.writeByte(ch);
     }
 }
+
 /// Roff text: a leading `\&` neutralizes control characters at line start.
 pub fn roff(w: W, text: []const u8) !void {
     try w.writeAll("\\&");
@@ -71,16 +78,19 @@ pub fn roff(w: W, text: []const u8) !void {
         else => try w.writeByte(ch),
     };
 }
+
 /// POSIX shell word: bare when unambiguous, otherwise single-quoted.
 pub fn shell(w: W, text: []const u8) !void {
     const safe = text.len > 0 and for (text) |ch| {
-        if (!(std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, "@%+=:,./_-", ch) != null)) break false;
+        if (!(std.ascii.isAlphanumeric(ch) or std.mem.indexOfScalar(u8, "@%+=:,./_-", ch) != null))
+            break false;
     } else true;
     if (safe) return w.writeAll(text);
     try w.writeByte('\'');
     for (text) |ch| if (ch == '\'') try w.writeAll("'\\''") else try w.writeByte(ch);
     try w.writeByte('\'');
 }
+
 /// YAML double-quoted scalar.
 pub fn yaml(w: W, text: []const u8) !void {
     try w.writeByte('"');
@@ -92,6 +102,7 @@ pub fn yaml(w: W, text: []const u8) !void {
     };
     try w.writeByte('"');
 }
+
 /// Length of a Markdown fence longer than any backtick run in `parts`.
 fn fenceLen(parts: []const []const u8) usize {
     var longest: usize = 0;
@@ -104,6 +115,7 @@ fn fenceLen(parts: []const []const u8) usize {
     }
     return @max(3, longest + 1);
 }
+
 fn backticks(w: W, n: usize) !void {
     for (0..n) |_| try w.writeByte('`');
 }
@@ -150,6 +162,7 @@ pub fn typeText(w: W, t: s.Type, escape: *const fn (W, []const u8) anyerror!void
             }
         },
     }
+
     if (t.nullable) try w.writeAll(" or null");
 }
 
@@ -167,10 +180,16 @@ fn exampleCommand(w: W, tool: []const u8, e: manifest.Example) !void {
 }
 
 const exit_table = [_]struct { []const u8, u8 }{
-    .{ "success", 0 },     .{ "failed (and unknown classes)", 1 }, .{ "invalid_params (and CLI usage)", 2 },
-    .{ "not_found", 3 },   .{ "denied", 4 },                       .{ "conflict", 5 },
-    .{ "unavailable", 6 }, .{ "timeout", 7 },                      .{ "cancelled", 8 },
-    .{ "protocol", 9 },    .{ "unsupported", 10 },                 .{ "internal", 11 },
+    .{ "success", 0 },   .{ "failed (and unknown classes)", 1 },
+    .{
+        "invalid_params (and CLI usage)",
+        2,
+    },
+    .{ "not_found", 3 }, .{ "denied", 4 },
+    .{ "conflict", 5 },  .{ "unavailable", 6 },
+    .{ "timeout", 7 },   .{ "cancelled", 8 },
+    .{ "protocol", 9 },  .{ "unsupported", 10 },
+    .{ "internal", 11 },
 };
 
 // --------------------------------------------------------------- Markdown
@@ -181,7 +200,14 @@ fn heading(w: W, level: usize) !void {
 }
 
 /// One verb's reference section. Shared by `docs` and `skill`.
-fn verbMarkdown(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: []const manifest.Example, level: usize) !void {
+fn verbMarkdown(
+    comptime G: type,
+    w: W,
+    tool: []const u8,
+    v: s.Verb,
+    examples: []const manifest.Example,
+    level: usize,
+) !void {
     try heading(w, level);
     try w.print("`{s} ", .{tool});
     try canonical(w, v.name);
@@ -193,16 +219,32 @@ fn verbMarkdown(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: [
         try name(w, v.name, .mcp, false);
         try w.writeAll("`");
     }
-    try w.print("\n- Grant: `{s}`\n", .{@tagName(v.grant)});
+
+    try w.print("\n- Grant: `{s}`", .{@tagName(v.grant)});
+    if (v.resource) |r| try w.print(" on `{s}`", .{r});
+    try w.writeAll("\n");
     switch (v.exit) {
         .standard => try w.writeAll("- Exit status: standard error mapping\n"),
-        .result => |field| try w.print("- Exit status: on success, `result.{s}`; errors use the standard mapping\n", .{field}),
+        .result => |field| try w.print(
+            "- Exit status: on success, `result.{s}`; errors use the standard mapping\n",
+            .{field},
+        ),
     }
-    if (G.isInteractive(v.name)) try w.writeAll("- Interactive: needs a terminal on stdin and stdout\n");
-    if (v.streams) try w.writeAll("- Streams: `--json` prints one item per line and suppresses the final success summary; MCP buffers at most 1024 items and 1 MiB per call (else `unsupported.stream_limit`)\n");
+
+    if (G.isInteractive(v.name))
+        try w.writeAll("- Interactive: needs a terminal on stdin and stdout\n");
+    if (v.streams)
+        try w.writeAll(
+            "- Streams: `--json` prints one item per line and suppresses the final success " ++
+                "summary; MCP buffers at most 1024 items and 1 MiB per call (else " ++
+                "`unsupported.stream_limit`)\n",
+        );
+
     try w.writeAll("\n");
     if (v.params.len > 0) {
-        try w.writeAll("| Flag | Type | Required | Default | Description |\n|---|---|---|---|---|\n");
+        try w.writeAll(
+            "| Flag | Type | Required | Default | Description |\n|---|---|---|---|---|\n",
+        );
         for (v.params) |p| {
             try w.writeAll("| `--");
             try flag(w, p.name);
@@ -216,6 +258,7 @@ fn verbMarkdown(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: [
         }
         try w.writeAll("\n");
     } else try w.writeAll("No parameters.\n\n");
+
     try w.writeAll("Result: ");
     try typeText(w, v.result, markdown);
     try w.writeAll("\n\n");
@@ -224,6 +267,7 @@ fn verbMarkdown(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: [
         try typeText(w, item, markdown);
         try w.writeAll("\n\n");
     }
+
     if (v.errors.len > 0) {
         try w.writeAll("| Error | Exit | Meaning |\n|---|---|---|\n");
         for (v.errors) |e| {
@@ -233,6 +277,7 @@ fn verbMarkdown(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: [
         }
         try w.writeAll("\n");
     }
+
     for (examples) |e| if (std.mem.eql(u8, e.verb, v.name)) {
         var n = fenceLen(&.{e.result});
         for (e.args) |arg| n = @max(n, fenceLen(&.{arg.value}));
@@ -248,7 +293,7 @@ fn verbMarkdown(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: [
 fn conventions(w: W, tool: []const u8) !void {
     try w.print(
         \\- Subcommands are space-separated (`{0s} grant issue`); the exact dotted wire name is also accepted (`{0s} grant.issue`).
-        \\- Every parameter is a named flag: `--name value` or `--name=value`. Values starting with `-` must use `=`. Booleans need `=true` or `=false`; arrays and objects take one JSON value. Flags cannot repeat and there are no positional arguments.
+        \\- Every parameter is a named flag: `--name value` or `--name=value`. Values starting with `-` must use `=`. A boolean flag alone means true; otherwise give `=true` or `=false`; arrays and objects take one JSON value. Flags cannot repeat and there are no positional arguments.
         \\- Global options: `--json`, `--socket <path>`, `--help`. With `--json`, stdout holds only the result or `{{"error":...}}`; diagnostics go to stderr.
         \\- Streaming commands with `--json` print one JSON item per line; the final success summary is validated (and sets the exit status) but not printed.
         \\- Match `error.code` and the exit status, never English messages.
@@ -293,20 +338,25 @@ pub fn writeSkill(comptime G: type, w: W, notes: []const u8) !void {
         \\- The examples below are illustrative and were never executed.
         \\
     , .{tool});
+
     try conventions(w, tool);
     try w.writeAll("## Commands\n\n| Command | Grant | Summary |\n|---|---|---|\n");
     for (G.verbs) |v| {
         if (G.isProductLocal(v.name)) continue;
         try w.print("| `{s} ", .{tool});
         try canonical(w, v.name);
-        try w.print("` | `{s}` | ", .{@tagName(v.grant)});
+        try w.print("` | `{s}`", .{@tagName(v.grant)});
+        if (v.resource) |r| try w.print(" on `{s}`", .{r});
+        try w.writeAll(" | ");
         try markdown(w, v.summary);
         try w.writeAll(" |\n");
     }
+
     try w.writeAll("\n## Reference\n\n");
     for (G.verbs) |v| {
         if (!G.isProductLocal(v.name)) try verbMarkdown(G, w, tool, v, G.examples, 3);
     }
+
     var local_heading = false;
     for (G.verbs) |v| {
         if (!G.isProductLocal(v.name) or G.isInteractive(v.name)) continue;
@@ -316,6 +366,7 @@ pub fn writeSkill(comptime G: type, w: W, notes: []const u8) !void {
         }
         try verbMarkdown(G, w, tool, v, G.examples, 3);
     }
+
     if (notes.len > 0) {
         try w.writeAll("## Notes\n\n");
         try w.writeAll(notes);
@@ -336,13 +387,20 @@ fn th(w: W, tool: []const u8, verb: ?[]const u8) !void {
     }
     try w.writeAll("\" \"1\" \"\" \"\" \"Venom Manual\"\n");
 }
+
 /// Roff text for a generated name (prefixed with `\&` like `roff`).
 fn roffName(w: W, text: []const u8, comptime as: Name) !void {
     try w.writeAll("\\&");
     try name(w, text, as, true);
 }
 
-fn verbRoff(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: []const manifest.Example) !void {
+fn verbRoff(
+    comptime G: type,
+    w: W,
+    tool: []const u8,
+    v: s.Verb,
+    examples: []const manifest.Example,
+) !void {
     try w.writeAll(".TP\n.B ");
     try roff(w, tool);
     try w.writeAll(" ");
@@ -352,14 +410,34 @@ fn verbRoff(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: []con
     try w.writeAll("\n.br\nWire name: ");
     try roff(w, v.name);
     try w.writeAll("; MCP tool: ");
-    if (G.isLocal(v.name)) try w.writeAll("none (local command)") else try roffName(w, v.name, .mcp);
-    try w.print("; grant: {s}.\n", .{@tagName(v.grant)});
-    if (G.isInteractive(v.name)) try w.writeAll(".br\nInteractive: needs a terminal on stdin and stdout\n");
+    if (G.isLocal(v.name))
+        try w.writeAll("none (local command)")
+    else
+        try roffName(w, v.name, .mcp);
+
+    try w.print("; grant: {s}", .{@tagName(v.grant)});
+    if (v.resource) |r| {
+        try w.writeAll(" on ");
+        try roff(w, r);
+    }
+
+    try w.writeAll(".\n");
+    if (G.isInteractive(v.name))
+        try w.writeAll(".br\nInteractive: needs a terminal on stdin and stdout\n");
     switch (v.exit) {
         .standard => {},
-        .result => |field| try w.print(".br\nOn success the exit status is result.{s}.\n", .{field}),
+        .result => |field| try w.print(
+            ".br\nOn success the exit status is result.{s}.\n",
+            .{field},
+        ),
     }
-    if (v.streams) try w.writeAll(".br\nStreams: \\-\\-json prints one item per line and suppresses the final success summary.\n");
+
+    if (v.streams)
+        try w.writeAll(
+            ".br\nStreams: \\-\\-json prints one item per line and suppresses the final success " ++
+                "summary.\n",
+        );
+
     try w.writeAll(".RS\n");
     for (v.params) |p| {
         try w.writeAll(".TP\n.B \\-\\-");
@@ -375,6 +453,7 @@ fn verbRoff(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: []con
         }
         try w.writeAll(".\n");
     }
+
     if (v.params.len == 0) try w.writeAll("No parameters.\n");
     try w.writeAll(".PP\nResult: ");
     try typeText(w, v.result, roff);
@@ -384,6 +463,7 @@ fn verbRoff(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: []con
         try typeText(w, item, roff);
         try w.writeAll(".\n");
     }
+
     for (v.errors) |e| {
         try w.writeAll(".PP\nError ");
         try roff(w, e.code);
@@ -391,6 +471,7 @@ fn verbRoff(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: []con
         try roff(w, e.summary);
         try w.writeAll(".\n");
     }
+
     for (examples) |e| if (std.mem.eql(u8, e.verb, v.name)) {
         // Example text is shell-quoted first, then escaped for roff.
         try w.writeAll(".PP\nExample:\n.nf\n\\&");
@@ -410,6 +491,7 @@ fn verbRoff(comptime G: type, w: W, tool: []const u8, v: s.Verb, examples: []con
         try roff(w, e.result);
         try w.writeAll("\n.fi\n");
     };
+
     try w.writeAll(".RE\n");
 }
 
@@ -422,8 +504,17 @@ fn overview(comptime G: type, w: W, full: bool) !void {
     try roff(w, G.schema.summary);
     try w.writeAll("\n.SH SYNOPSIS\n.B ");
     try roff(w, tool);
-    try w.writeAll("\n<command> [\\-\\-json] [\\-\\-socket path] [\\-\\-help] [options]\n.SH DESCRIPTION\n");
-    try w.writeAll("Subcommands are space\\-separated; the dotted wire name is also accepted. Every parameter is a named flag. Values starting with \\- must use =. Booleans need =true or =false; arrays and objects take one JSON value. With \\-\\-json, stdout holds only the result or the error wrapper.\n");
+    try w.writeAll(
+        "\n<command> [\\-\\-json] [\\-\\-socket path] [\\-\\-help] [options]\n.SH DESCRIPTION\n",
+    );
+
+    try w.writeAll(
+        "Subcommands are space\\-separated; the dotted wire name is also accepted. Every " ++
+            "parameter is a named flag. Values starting with \\- must use =. A boolean flag " ++
+            "alone means true; otherwise give =true or =false; arrays and objects take one JSON " ++
+            "value. With \\-\\-json, stdout holds only the result or the error wrapper.\n",
+    );
+
     try w.writeAll(".SH COMMANDS\n");
     for (G.verbs) |v| {
         if (full) try verbRoff(G, w, tool, v, G.examples) else {
@@ -436,6 +527,7 @@ fn overview(comptime G: type, w: W, full: bool) !void {
             try w.writeAll("\n");
         }
     }
+
     try w.writeAll(".SH EXIT STATUS\n");
     for (exit_table) |row| {
         try w.print(".TP\n{d}\n", .{row[1]});
@@ -451,7 +543,11 @@ pub fn manPages(comptime G: type, a: Allocator) ![]Page {
     var pages: std.ArrayList(Page) = .empty;
     var out: std.Io.Writer.Allocating = .init(a);
     try overview(G, &out.writer, false);
-    try pages.append(a, .{ .name = try std.fmt.allocPrint(a, "{s}.1", .{tool}), .content = try out.toOwnedSlice() });
+    try pages.append(
+        a,
+        .{ .name = try std.fmt.allocPrint(a, "{s}.1", .{tool}), .content = try out.toOwnedSlice() },
+    );
+
     for (G.verbs) |v| {
         var file: std.Io.Writer.Allocating = .init(a);
         try file.writer.print("{s}-", .{tool});
@@ -471,8 +567,12 @@ pub fn manPages(comptime G: type, a: Allocator) ![]Page {
         try w.writeAll(".SH SEE ALSO\n.BR ");
         try roff(w, tool);
         try w.writeAll(" (1)\n");
-        try pages.append(a, .{ .name = try file.toOwnedSlice(), .content = try body.toOwnedSlice() });
+        try pages.append(
+            a,
+            .{ .name = try file.toOwnedSlice(), .content = try body.toOwnedSlice() },
+        );
     }
+
     return pages.toOwnedSlice(a);
 }
 

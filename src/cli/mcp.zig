@@ -4,6 +4,7 @@
 //! so daemon-side validation and grant checks apply exactly as for the CLI.
 //! The tool catalog is derived from the same normalized verb model as the CLI
 //! and is fixed for the adapter's lifetime. Diagnostics go to stderr only.
+
 const std = @import("std");
 const proto = @import("proto");
 const runtime = @import("runtime.zig");
@@ -18,7 +19,9 @@ pub const max_stream_items = 1024;
 pub const max_stream_bytes = 1024 * 1024;
 /// Longest accepted JSON-RPC line; longer lines get a parse error.
 pub const max_line = 4 * 1024 * 1024;
-const stream_note = " Streaming: items are buffered to completion, at most 1024 items and 1 MiB of compact item JSON per call; larger streams fail with unsupported.stream_limit.";
+
+const stream_note = " Streaming: items are buffered to completion, at most 1024 items and 1 MiB " ++
+    "of compact item JSON per call; larger streams fail with unsupported.stream_limit.";
 
 /// Local bootstrap verbs dispatch in-process and are never MCP tools.
 pub fn local(comptime name: []const u8) bool {
@@ -56,7 +59,8 @@ pub const Options = struct {
 
 /// Run the adapter until stdin closes or `interrupted` is set.
 pub fn serve(comptime G: type, gpa: Allocator, options: Options) !void {
-    var adapter: Adapter(G) = try .init(gpa, options);
+    var adapter: Adapter(G) = undefined;
+    try adapter.init(gpa, options);
     defer adapter.deinit();
     try adapter.run();
 }
@@ -69,7 +73,11 @@ pub fn catalog(comptime G: type, a: Allocator) !Value {
     inline for (&G.verbs) |*v| if (comptime !G.isLocal(v.name)) {
         var tool: Value = .{ .object = .empty };
         try tool.object.put(a, "name", .{ .string = comptime toolName(v.name) });
-        try tool.object.put(a, "description", .{ .string = if (v.streams) v.summary ++ stream_note else v.summary });
+        try tool.object.put(
+            a,
+            "description",
+            .{ .string = if (v.streams) v.summary ++ stream_note else v.summary },
+        );
         try tool.object.put(a, "inputSchema", try objectSchema(a, v.params));
         try tool.object.put(a, "outputSchema", try outputSchema(a, v));
         try tools.append(tool);
@@ -109,11 +117,15 @@ fn objectSchema(a: Allocator, fields: []const s.Field) error{OutOfMemory}!Value 
     for (fields) |f| {
         var property = try typeSchema(a, f.type);
         try property.object.put(a, "description", .{ .string = f.summary });
-        if (f.default) |d| try property.object.put(a, "default", std.json.parseFromSliceLeaky(Value, a, d, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // The generator validated every default as JSON of its type.
-            else => unreachable,
-        });
+        if (f.default) |d| try property.object.put(
+            a,
+            "default",
+            std.json.parseFromSliceLeaky(Value, a, d, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The generator validated every default as JSON of its type.
+                else => unreachable,
+            },
+        );
         try properties.object.put(a, f.name, property);
         if (f.required) try required.append(.{ .string = f.name });
     }
@@ -147,7 +159,8 @@ pub fn typeSchema(a: Allocator, t: s.Type) error{OutOfMemory}!Value {
 }
 
 fn number(x: f64) Value {
-    if (@floor(x) == x and @abs(x) <= @as(f64, @floatFromInt(s.max_safe_integer))) return .{ .integer = @intFromFloat(x) };
+    if (@floor(x) == x and @abs(x) <= @as(f64, @floatFromInt(s.max_safe_integer)))
+        return .{ .integer = @intFromFloat(x) };
     return .{ .float = x };
 }
 
@@ -246,11 +259,18 @@ fn Adapter(comptime G: type) type {
         catalog_arena: std.heap.ArenaAllocator,
         tools: Value,
 
-        fn init(gpa: Allocator, options: Options) !Self {
-            var arena = std.heap.ArenaAllocator.init(gpa);
-            errdefer arena.deinit();
-            const tools = try catalog(G, arena.allocator());
-            return .{ .gpa = gpa, .options = options, .input = .{ .fd = options.input }, .catalog_arena = arena, .tools = tools };
+        /// Initialise in place: the catalog's values keep the arena's
+        /// allocator, so the arena must not move once it is in use.
+        fn init(self: *Self, gpa: Allocator, options: Options) !void {
+            self.* = .{
+                .gpa = gpa,
+                .options = options,
+                .input = .{ .fd = options.input },
+                .catalog_arena = .init(gpa),
+                .tools = .null,
+            };
+            errdefer self.catalog_arena.deinit();
+            self.tools = try catalog(G, self.catalog_arena.allocator());
         }
 
         fn deinit(self: *Self) void {
@@ -287,7 +307,12 @@ fn Adapter(comptime G: type) type {
             var arena_state = std.heap.ArenaAllocator.init(self.gpa);
             defer arena_state.deinit();
             const a = arena_state.allocator();
-            const message = std.json.parseFromSliceLeaky(Value, a, line, .{}) catch |err| switch (err) {
+            const message = std.json.parseFromSliceLeaky(
+                Value,
+                a,
+                line,
+                .{},
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return self.rpcError(a, .null, -32700, "parse error"),
             };
@@ -299,13 +324,23 @@ fn Adapter(comptime G: type) type {
                 else => return self.rpcError(a, .null, -32600, "invalid request id"),
             } else .null;
             const version = object.get("jsonrpc");
-            if (version == null or version.? != .string or !std.mem.eql(u8, version.?.string, "2.0")) return self.rpcError(a, id, -32600, "jsonrpc must be \"2.0\"");
-            const method = object.get("method") orelse return; // a response to us; we send no requests
+            if (version == null or
+                version.? != .string or
+                !std.mem.eql(u8, version.?.string, "2.0"))
+                return self.rpcError(a, id, -32600, "jsonrpc must be \"2.0\"");
+            const method = object.get(
+                "method",
+            ) orelse return; // a response to us; we send no requests
             if (method != .string) return self.rpcError(a, id, -32600, "method must be a string");
             // Notifications (initialized, cancelled outside a call) need no reply.
             if (raw_id == null) return;
             const params = object.get("params");
-            if (params) |p| if (p != .object) return self.rpcError(a, id, -32602, "params must be an object");
+            if (params) |p| if (p != .object) return self.rpcError(
+                a,
+                id,
+                -32602,
+                "params must be an object",
+            );
             const name = method.string;
             if (std.mem.eql(u8, name, "initialize")) return self.reply(a, id, .{
                 .protocolVersion = protocol_version,
@@ -321,9 +356,19 @@ fn Adapter(comptime G: type) type {
 
         fn call(self: *Self, a: Allocator, id: Value, params: ?Value) !void {
             const p = params orelse return self.rpcError(a, id, -32602, "missing params");
-            const name = p.object.get("name") orelse return self.rpcError(a, id, -32602, "missing tool name");
+            const name = p.object.get("name") orelse return self.rpcError(
+                a,
+                id,
+                -32602,
+                "missing tool name",
+            );
             if (name != .string) return self.rpcError(a, id, -32602, "tool name must be a string");
-            const verb = find(name.string) orelse return self.rpcError(a, id, -32602, "unknown tool");
+            const verb = find(name.string) orelse return self.rpcError(
+                a,
+                id,
+                -32602,
+                "unknown tool",
+            );
             var args: Value = p.object.get("arguments") orelse .{ .object = .empty };
             if (args == .null) args = .{ .object = .empty };
             if (args != .object) return self.rpcError(a, id, -32602, "arguments must be an object");
@@ -331,7 +376,11 @@ fn Adapter(comptime G: type) type {
             if (try s.validateParams(a, verb.params, &args)) |f| {
                 var data: Value = .{ .object = .empty };
                 try data.object.put(a, "param", .{ .string = f.path });
-                return self.toolError(a, id, .{ .code = f.code(), .message = "parameter validation failed", .data = data });
+                return self.toolError(
+                    a,
+                    id,
+                    .{ .code = f.code(), .message = "parameter validation failed", .data = data },
+                );
             }
             switch (try self.dispatch(a, id, verb, args)) {
                 // MCP: no response for a cancelled request.
@@ -339,7 +388,15 @@ fn Adapter(comptime G: type) type {
                 .failure => |f| try self.toolError(a, id, f),
                 .success => |structured| {
                     const text = try std.json.Stringify.valueAlloc(a, structured, .{});
-                    try self.reply(a, id, .{ .content = &[_]Content{.{ .text = text }}, .structuredContent = structured, .isError = false });
+                    try self.reply(
+                        a,
+                        id,
+                        .{
+                            .content = &[_]Content{.{ .text = text }},
+                            .structuredContent = structured,
+                            .isError = false,
+                        },
+                    );
                 },
             }
         }
@@ -351,24 +408,49 @@ fn Adapter(comptime G: type) type {
             return null;
         }
 
-        fn dispatch(self: *Self, a: Allocator, id: Value, verb: *const s.Verb, args: Value) !Outcome {
+        fn dispatch(
+            self: *Self,
+            a: Allocator,
+            id: Value,
+            verb: *const s.Verb,
+            args: Value,
+        ) !Outcome {
             var client = proto.Client.init(self.gpa, .{
                 .tool = G.schema.tool,
                 .path = self.options.path,
-                .hello = .{ .identity = .{ .name = G.schema.tool, .version = self.options.version }, .caps = &.{"cancel"} },
+                .hello = .{
+                    .identity = .{ .name = G.schema.tool, .version = self.options.version },
+                    .caps = &.{"cancel"},
+                },
             }) catch |err| return self.transport(a, err);
             defer client.deinit();
             while (!(client.pollHello(50) catch |err| {
                 if (err == error.DeniedToken) {
                     var data: Value = .{ .object = .empty };
-                    try data.object.put(a, "reason", .{ .string = @tagName(client.token_failure orelse .invalid) });
-                    return .{ .failure = .{ .code = "denied.token", .message = "token authentication failed", .data = data } };
+                    try data.object.put(
+                        a,
+                        "reason",
+                        .{ .string = @tagName(client.token_failure orelse .invalid) },
+                    );
+                    return .{
+                        .failure = .{
+                            .code = "denied.token",
+                            .message = "token authentication failed",
+                            .data = data,
+                        },
+                    };
                 }
                 return self.transport(a, err);
             })) {
                 if (try self.service(id)) return .cancelled;
             }
-            if (verb.streams and !client.connection.hasCap("cancel")) return .{ .failure = .{ .code = "unsupported.capability", .message = "daemon did not negotiate cancel, which streaming tools require" } };
+            if (verb.streams and !client.connection.hasCap("cancel"))
+                return .{
+                    .failure = .{
+                        .code = "unsupported.capability",
+                        .message = "daemon did not negotiate cancel, which streaming tools require",
+                    },
+                };
             client.request(@as(i64, 2), verb.name, args) catch |err| return self.transport(a, err);
             var items = std.json.Array.init(a);
             var item_bytes: usize = 0;
@@ -377,16 +459,26 @@ fn Adapter(comptime G: type) type {
                     cancelUpstream(&client);
                     return .cancelled;
                 }
-                const msg = (client.receive(50) catch |err| return self.transport(a, err)) orelse continue;
+                const msg = (client.receive(50) catch |err| return self.transport(
+                    a,
+                    err,
+                )) orelse continue;
                 if (msg != .ndjson) return self.transport(a, error.InvalidResponse);
                 // Parsed values live in the per-message arena `a`.
-                const response = proto.Response.parse(a, msg.ndjson) catch |err| return self.transport(a, err);
+                const response = proto.Response.parse(
+                    a,
+                    msg.ndjson,
+                ) catch |err| return self.transport(a, err);
                 if (response.id) |rid| {
                     if (rid.eql(.{ .integer = 3 })) continue;
-                    if (!rid.eql(.{ .integer = 2 })) return self.transport(a, error.InvalidResponse);
-                } else if (response.body != .@"error") return self.transport(a, error.InvalidResponse);
+                    if (!rid.eql(.{ .integer = 2 }))
+                        return self.transport(a, error.InvalidResponse);
+                } else if (response.body != .@"error")
+                    return self.transport(a, error.InvalidResponse);
                 switch (response.body) {
-                    .@"error" => |e| return .{ .failure = .{ .code = e.code, .message = e.message, .data = e.data } },
+                    .@"error" => |e| return .{
+                        .failure = .{ .code = e.code, .message = e.message, .data = e.data },
+                    },
                     .item => |raw| {
                         const t = verb.item orelse return self.transport(a, error.InvalidResponse);
                         var value = raw;
@@ -399,14 +491,21 @@ fn Adapter(comptime G: type) type {
                         try items.append(value);
                         if (items.items.len > max_stream_items or item_bytes > max_stream_bytes) {
                             cancelUpstream(&client);
-                            return .{ .failure = .{ .code = "unsupported.stream_limit", .message = "stream exceeded 1024 items or 1 MiB; use the CLI's --json streaming instead" } };
+                            return .{
+                                .failure = .{
+                                    .code = "unsupported.stream_limit",
+                                    .message = "stream exceeded 1024 items or 1 MiB; use the " ++
+                                        "CLI's --json streaming instead",
+                                },
+                            };
                         }
                     },
                     .ok => |raw| {
                         var value = raw;
                         if (try invalid(a, verb.result, &value)) return invalidResult();
                         var structured: Value = .{ .object = .empty };
-                        if (verb.streams) try structured.object.put(a, "items", .{ .array = items });
+                        if (verb.streams)
+                            try structured.object.put(a, "items", .{ .array = items });
                         try structured.object.put(a, "result", value);
                         return .{ .success = structured };
                     },
@@ -440,22 +539,41 @@ fn Adapter(comptime G: type) type {
         }
 
         fn reply(self: *Self, a: Allocator, id: Value, result: anytype) !void {
-            try runtime.line(a, self.options.output, .{ .jsonrpc = "2.0", .id = id, .result = result });
+            try runtime.line(
+                a,
+                self.options.output,
+                .{ .jsonrpc = "2.0", .id = id, .result = result },
+            );
         }
 
         fn rpcError(self: *Self, a: Allocator, id: Value, code: i64, message: []const u8) !void {
-            try runtime.line(a, self.options.output, .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } });
+            try runtime.line(
+                a,
+                self.options.output,
+                .{ .jsonrpc = "2.0", .id = id, .@"error" = .{ .code = code, .message = message } },
+            );
         }
 
         fn transport(self: *Self, a: Allocator, err: anyerror) !Outcome {
             const data = try runtime.transportData(a, G.schema.tool, self.options.path, err);
-            return .{ .failure = .{ .code = runtime.transportCode(err), .message = runtime.transportMessage(err), .data = data } };
+            return .{
+                .failure = .{
+                    .code = runtime.transportCode(err),
+                    .message = try runtime.transportMessage(
+                        a,
+                        G.schema.tool,
+                        self.options.path,
+                        err,
+                    ),
+                    .data = data,
+                },
+            };
         }
 
         /// Execution failures are tool results, not JSON-RPC errors. The Venom
         /// error wrapper is preserved verbatim; structuredContent is omitted.
         fn toolError(self: *Self, a: Allocator, id: Value, f: Failure) !void {
-            const text = try std.json.Stringify.valueAlloc(a, .{ .@"error" = f }, .{ .emit_null_optional_fields = false });
+            const text = try proto.json.omitNull(a, .{ .@"error" = f });
             try self.reply(a, id, .{ .content = &[_]Content{.{ .text = text }}, .isError = true });
         }
     };
@@ -467,20 +585,25 @@ fn invalid(a: Allocator, t: s.Type, value: *Value) !bool {
 }
 
 fn invalidResult() Outcome {
-    return .{ .failure = .{ .code = "internal.result", .message = "daemon result does not match schema" } };
+    return .{
+        .failure = .{ .code = "internal.result", .message = "daemon result does not match schema" },
+    };
 }
 
 /// Is `line` a `notifications/cancelled` for request `id`?
 fn cancels(gpa: Allocator, line: []const u8, id: Value) bool {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const message = std.json.parseFromSliceLeaky(Value, arena.allocator(), line, .{}) catch return false;
-    if (message != .object) return false;
-    const method = message.object.get("method") orelse return false;
-    if (method != .string or !std.mem.eql(u8, method.string, "notifications/cancelled")) return false;
-    const params = message.object.get("params") orelse return false;
-    if (params != .object) return false;
-    const request = params.object.get("requestId") orelse return false;
+    const message = std.json.parseFromSliceLeaky(
+        Value,
+        arena.allocator(),
+        line,
+        .{},
+    ) catch return false;
+    const method = proto.json.str(message, "method") orelse return false;
+    if (!std.mem.eql(u8, method, "notifications/cancelled")) return false;
+    const request = proto.json.get(proto.json.get(message, "params"), "requestId") orelse
+        return false;
     return switch (request) {
         .integer => |n| id == .integer and id.integer == n,
         .string => |text| id == .string and std.mem.eql(u8, id.string, text),
@@ -499,6 +622,7 @@ fn cancelUpstream(client: *proto.Client) void {
         if (msg != .ndjson) return;
         var response = proto.Response.parse(client.connection.gpa, msg.ndjson) catch return;
         defer response.deinit();
-        if (response.body != .item and response.id != null and response.id.?.eql(.{ .integer = 2 })) return;
+        if (response.body != .item and response.id != null and response.id.?.eql(.{ .integer = 2 }))
+            return;
     }
 }

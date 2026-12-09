@@ -50,9 +50,11 @@
 //!
 //! The supervisor itself is driven from one thread (`run` or `tick`); only the
 //! workers' `Stop` flags are shared with other threads.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const iface = @import("iface");
+const sys = @import("sys");
 
 /// Nonblocking, pinned process-group termination of daemon-created leaders
 /// Linux and macOS; see `leaders.zig`.
@@ -96,6 +98,7 @@ pub const Stop = struct {
     pub fn requested(self: *const Stop) bool {
         return self.flag.load(.acquire);
     }
+
     pub fn request(self: *Stop) void {
         self.flag.store(true, .release);
     }
@@ -115,6 +118,7 @@ pub const Task = struct {
         iface.assertImplements(VTable, T);
         return .{ .ptr = impl, .vtable = &struct {
             const vt: VTable = .{ .run = runThunk };
+
             fn runThunk(ptr: *anyopaque, stop: *const Stop) anyerror!void {
                 return iface.cast(T, ptr).run(stop);
             }
@@ -249,7 +253,12 @@ pub const Supervisor = struct {
         w.task = task;
     }
 
-    pub fn addProcess(self: *Supervisor, name: []const u8, argv: []const []const u8, policy: Policy) !void {
+    pub fn addProcess(
+        self: *Supervisor,
+        name: []const u8,
+        argv: []const []const u8,
+        policy: Policy,
+    ) !void {
         if (argv.len == 0) return error.EmptyArgv;
         const list = try self.gpa.allocSentinel(?[*:0]const u8, argv.len, null);
         var filled: usize = 0;
@@ -268,7 +277,11 @@ pub const Supervisor = struct {
 
     fn add(self: *Supervisor, name: []const u8, kind: Kind, policy: Policy) !*Worker {
         if (self.stopping) return error.ShuttingDown;
-        for (self.workers.items) |w| if (std.mem.eql(u8, w.name, name)) return error.DuplicateWorker;
+        for (self.workers.items) |w| if (std.mem.eql(
+            u8,
+            w.name,
+            name,
+        )) return error.DuplicateWorker;
         try self.workers.ensureUnusedCapacity(self.gpa, 1);
         const w = try self.gpa.create(Worker);
         errdefer self.gpa.destroy(w);
@@ -289,7 +302,8 @@ pub const Supervisor = struct {
         for (self.workers.items) |w| {
             if (w.state == .running) if (self.reap(w, false)) |exit| self.exited(w, exit, now);
             if (self.stopping) continue;
-            if (w.state == .pending or (w.state == .backoff and now >= w.next_ms)) self.start(w, now);
+            if (w.state == .pending or (w.state == .backoff and now >= w.next_ms))
+                self.start(w, now);
         }
         if (self.options.reap_orphans and !self.stopping) self.reapOrphans();
         if (self.dirty) self.publish();
@@ -304,7 +318,8 @@ pub const Supervisor = struct {
         while (true) {
             var peek: linux.siginfo_t = undefined;
             peek.fields.common.first.piduid.pid = 0;
-            if (linux.errno(linux.waitid(.ALL, 0, &peek, flags | linux.W.NOWAIT, null)) != .SUCCESS) return;
+            if (linux.errno(linux.waitid(.ALL, 0, &peek, flags | linux.W.NOWAIT, null)) != .SUCCESS)
+                return;
             const pid = peek.fields.common.first.piduid.pid;
             if (pid == 0) return;
             // A process worker that just exited: `tick` reaps it next turn,
@@ -355,6 +370,7 @@ pub const Supervisor = struct {
             .pending, .backoff => w.state = .stopped,
             else => {},
         };
+
         self.dirty = true;
         self.publish();
         const deadline = monotonicMs() + grace_ms;
@@ -367,16 +383,21 @@ pub const Supervisor = struct {
             if (monotonicMs() >= deadline) break;
             sleepMs(10);
         }
+
         for (self.workers.items) |w| if (w.state == .running) {
             switch (w.kind) {
                 .thread => self.warn("worker ignores stop; waiting", .{ .worker = w.name }),
                 .process => {
-                    self.warn("worker did not stop in time; killing", .{ .worker = w.name, .pid = w.pid });
+                    self.warn(
+                        "worker did not stop in time; killing",
+                        .{ .worker = w.name, .pid = w.pid },
+                    );
                     _ = c.kill(-w.pid, .KILL);
                 },
             }
             self.settle(w, self.reap(w, true).?);
         };
+
         self.publish();
         self.info("stopped", .{});
     }
@@ -400,14 +421,20 @@ pub const Supervisor = struct {
                     self.exited(w, .{ .@"error" = err }, now);
                     return;
                 };
-                self.info("worker started", .{ .worker = w.name, .kind = w.kind, .restarts = w.restarts });
+                self.info(
+                    "worker started",
+                    .{ .worker = w.name, .kind = w.kind, .restarts = w.restarts },
+                );
             },
             .process => {
                 w.pid = spawn(w.argv) catch |err| {
                     self.exited(w, .{ .@"error" = err }, now);
                     return;
                 };
-                self.info("worker started", .{ .worker = w.name, .kind = w.kind, .pid = w.pid, .restarts = w.restarts });
+                self.info(
+                    "worker started",
+                    .{ .worker = w.name, .kind = w.kind, .pid = w.pid, .restarts = w.restarts },
+                );
             },
         }
         w.state = .running;
@@ -448,8 +475,14 @@ pub const Supervisor = struct {
         if (w.kind == .thread) {
             self.thread_ended = true;
             // A clean return is how a daemon ends: only a failure is worth a warning.
-            if (self.options.reap_orphans and exit.failed()) self.warn("thread worker failed; orphans are no longer reaped and stay zombies until restart", .{ .worker = w.name });
+            if (self.options.reap_orphans and exit.failed())
+                self.warn(
+                    "thread worker failed; orphans are no longer reaped and stay zombies until " ++
+                        "restart",
+                    .{ .worker = w.name },
+                );
         }
+
         w.last_exit = exit;
         w.pid = 0;
         self.dirty = true;
@@ -459,17 +492,20 @@ pub const Supervisor = struct {
             .on_failure => exit.failed(),
             .never => false,
         };
+
         if (exit.failed()) w.failures += 1;
         if (!restart) {
             w.state = if (exit.failed()) .failed else .exited;
             self.logExit(w, exit, "worker ended");
             return;
         }
+
         if (w.policy.max_failures) |max| if (w.failures > max) {
             w.state = .failed;
             self.logExit(w, exit, "worker failed too often; giving up");
             return;
         };
+
         const delay = w.policy.delay(@max(w.failures, 1));
         w.state = .backoff;
         w.next_ms = now + delay;
@@ -481,16 +517,33 @@ pub const Supervisor = struct {
         const level: log.Level = if (exit.failed()) .warn else .info;
         const delay: ?u32 = if (w.state == .backoff) w.policy.delay(@max(w.failures, 1)) else null;
         switch (exit) {
-            .ok => l.log(level, msg, .{ .worker = w.name, .exit = "ok", .failures = w.failures, .delay_ms = delay }),
-            .@"error" => |e| l.log(level, msg, .{ .worker = w.name, .@"error" = e, .failures = w.failures, .delay_ms = delay }),
-            .code => |code| l.log(level, msg, .{ .worker = w.name, .code = code, .failures = w.failures, .delay_ms = delay }),
-            .signal => |sig| l.log(level, msg, .{ .worker = w.name, .signal = sig, .failures = w.failures, .delay_ms = delay }),
+            .ok => l.log(
+                level,
+                msg,
+                .{ .worker = w.name, .exit = "ok", .failures = w.failures, .delay_ms = delay },
+            ),
+            .@"error" => |e| l.log(
+                level,
+                msg,
+                .{ .worker = w.name, .@"error" = e, .failures = w.failures, .delay_ms = delay },
+            ),
+            .code => |code| l.log(
+                level,
+                msg,
+                .{ .worker = w.name, .code = code, .failures = w.failures, .delay_ms = delay },
+            ),
+            .signal => |sig| l.log(
+                level,
+                msg,
+                .{ .worker = w.name, .signal = sig, .failures = w.failures, .delay_ms = delay },
+            ),
         }
     }
 
     fn info(self: *Supervisor, msg: []const u8, fields: anytype) void {
         if (self.options.logger) |l| l.info(msg, fields);
     }
+
     fn warn(self: *Supervisor, msg: []const u8, fields: anytype) void {
         if (self.options.logger) |l| l.warn(msg, fields);
     }
@@ -498,7 +551,10 @@ pub const Supervisor = struct {
     fn publish(self: *Supervisor) void {
         self.dirty = false;
         const p = self.options.status_path orelse return;
-        self.writeStatus(p) catch |err| self.warn("cannot write status file", .{ .path = p, .@"error" = err });
+        self.writeStatus(p) catch |err| self.warn(
+            "cannot write status file",
+            .{ .path = p, .@"error" = err },
+        );
     }
 
     /// Renders the status document into `w`.
@@ -513,49 +569,55 @@ pub const Supervisor = struct {
         try s.write(self.stopping);
         try s.objectField("workers");
         try s.beginArray();
-        for (self.workers.items) |wk| {
-            try s.beginObject();
-            try s.objectField("name");
-            try s.write(wk.name);
-            try s.objectField("kind");
-            try s.write(@tagName(wk.kind));
-            try s.objectField("state");
-            try s.write(@tagName(wk.state));
-            try s.objectField("pid");
-            try s.write(if (wk.pid != 0) @as(?c.pid_t, wk.pid) else null);
-            try s.objectField("restarts");
-            try s.write(wk.restarts);
-            try s.objectField("failures");
-            try s.write(wk.failures);
-            try s.objectField("last_exit");
-            if (wk.last_exit) |exit| {
-                try s.beginObject();
-                switch (exit) {
-                    .ok => {
-                        try s.objectField("ok");
-                        try s.write(true);
-                    },
-                    .@"error" => |e| {
-                        try s.objectField("error");
-                        try s.write(@errorName(e));
-                    },
-                    .code => |code| {
-                        try s.objectField("code");
-                        try s.write(code);
-                    },
-                    .signal => |sig| {
-                        try s.objectField("signal");
-                        try s.write(sig);
-                    },
-                }
-                try s.endObject();
-            } else try s.write(null);
-            try s.objectField("restart_in_ms");
-            try s.write(if (wk.state == .backoff) @as(?i64, @max(0, wk.next_ms - self.options.clock())) else null);
-            try s.endObject();
-        }
+        for (self.workers.items) |wk| try s.write(self.workerStatus(wk));
         try s.endArray();
         try s.endObject();
+    }
+
+    /// One worker in the status document. Absent values are written as null.
+    const WorkerStatus = struct {
+        name: []const u8,
+        kind: []const u8,
+        state: []const u8,
+        pid: ?c.pid_t,
+        restarts: u32,
+        failures: u32,
+        last_exit: ?ExitStatus,
+        restart_in_ms: ?i64,
+    };
+
+    /// An `Exit` as a one-field object: `{"ok":true}`, `{"error":"Name"}`,
+    /// `{"code":3}` or `{"signal":9}`.
+    const ExitStatus = union(enum) {
+        ok: bool,
+        @"error": []const u8,
+        code: u8,
+        signal: u32,
+
+        fn of(exit: Exit) ExitStatus {
+            return switch (exit) {
+                .ok => .{ .ok = true },
+                .@"error" => |e| .{ .@"error" = @errorName(e) },
+                .code => |code| .{ .code = code },
+                .signal => |sig| .{ .signal = sig },
+            };
+        }
+    };
+
+    fn workerStatus(self: *const Supervisor, wk: *const Worker) WorkerStatus {
+        return .{
+            .name = wk.name,
+            .kind = @tagName(wk.kind),
+            .state = @tagName(wk.state),
+            .pid = if (wk.pid != 0) wk.pid else null,
+            .restarts = wk.restarts,
+            .failures = wk.failures,
+            .last_exit = if (wk.last_exit) |exit| .of(exit) else null,
+            .restart_in_ms = if (wk.state == .backoff)
+                @max(0, wk.next_ms - self.options.clock())
+            else
+                null,
+        };
     }
 
     fn writeStatus(self: *const Supervisor, p: []const u8) !void {
@@ -563,28 +625,7 @@ pub const Supervisor = struct {
         defer buf.deinit();
         try self.status(&buf.writer);
         try buf.writer.writeByte('\n');
-        const final = try self.gpa.dupeSentinel(u8, p, 0);
-        defer self.gpa.free(final);
-        const tmp = try std.fmt.allocPrintSentinel(self.gpa, "{s}.tmp", .{p}, 0);
-        defer self.gpa.free(tmp);
-        const fd = c.open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
-        if (fd < 0) return error.OpenFailed;
-        var rest = buf.written();
-        while (rest.len > 0) {
-            const n = c.write(fd, rest.ptr, rest.len);
-            if (n < 0 and c.errno(n) == .INTR) continue;
-            if (n <= 0) {
-                _ = c.close(fd);
-                _ = c.unlink(tmp);
-                return error.WriteFailed;
-            }
-            rest = rest[@intCast(n)..];
-        }
-        _ = c.close(fd);
-        if (c.rename(tmp, final) != 0) {
-            _ = c.unlink(tmp);
-            return error.RenameFailed;
-        }
+        try sys.fs.writeFileAtomic(p, buf.written(), .{});
     }
 
     fn removeStatus(self: *Supervisor, p: []const u8) void {
@@ -607,7 +648,11 @@ fn spawn(argv: [:null]?[*:0]const u8) !c.pid_t {
         _ = c.setpgid(0, 0);
         // Handlers are reset by exec; restore default dispositions for the
         // signals a supervisor typically catches, and unblock everything.
-        const dfl: c.Sigaction = .{ .handler = .{ .handler = c.SIG.DFL }, .mask = std.mem.zeroes(c.sigset_t), .flags = 0 };
+        const dfl: c.Sigaction = .{
+            .handler = .{ .handler = c.SIG.DFL },
+            .mask = std.mem.zeroes(c.sigset_t),
+            .flags = 0,
+        };
         _ = c.sigaction(.TERM, &dfl, null);
         _ = c.sigaction(.INT, &dfl, null);
         _ = c.sigaction(.HUP, &dfl, null);
@@ -632,7 +677,11 @@ fn onSignal(_: std.posix.SIG) callconv(.c) void {
 /// its daemons because its terminal closed. A client that
 /// must clean up its terminal opts in with `routeHangup`.
 pub fn installSignalHandlers() *std.atomic.Value(bool) {
-    const action: std.posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = onSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
     std.posix.sigaction(.TERM, &action, null);
     std.posix.sigaction(.INT, &action, null);
     return &signaled;
@@ -647,21 +696,24 @@ pub fn routeHangup() void {
     var current: std.posix.Sigaction = undefined;
     std.posix.sigaction(.HUP, null, &current);
     if (current.handler.handler == std.posix.SIG.IGN) return;
-    const action: std.posix.Sigaction = .{ .handler = .{ .handler = onSignal }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    const action: std.posix.Sigaction = .{
+        .handler = .{ .handler = onSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
     std.posix.sigaction(.HUP, &action, null);
 }
 
-pub fn monotonicMs() i64 {
-    var ts: c.timespec = undefined;
-    if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return 0;
-    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
-}
+pub const monotonicMs = sys.clock.monotonicMs;
 
 /// wait(2)'s `__WNOTHREAD`: only the calling thread's children.
 const wnothread: u32 = 0x20000000;
 
 fn sleepMs(ms: u32) void {
-    var req: c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(@as(u64, ms % 1000) * 1_000_000) };
+    var req: c.timespec = .{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast(@as(u64, ms % 1000) * 1_000_000),
+    };
     while (c.nanosleep(&req, &req) != 0 and c.errno(@as(c_int, -1)) == .INTR) {}
 }
 
@@ -695,6 +747,7 @@ test "supervisor: backoff doubles from initial and caps at max" {
 const Flaky = struct {
     calls: std.atomic.Value(u32) = .init(0),
     fail_first: u32,
+
     pub fn run(self: *Flaky, _: *const Stop) anyerror!void {
         if (self.calls.fetchAdd(1, .acq_rel) < self.fail_first) return error.Boom;
     }
@@ -728,6 +781,7 @@ test "supervisor: max_failures gives up" {
 
 const Loop = struct {
     ticks: std.atomic.Value(u32) = .init(0),
+
     pub fn run(self: *Loop, stop: *const Stop) anyerror!void {
         while (!stop.requested()) {
             _ = self.ticks.fetchAdd(1, .monotonic);
@@ -761,7 +815,11 @@ test "supervisor: child process exit codes, restarts and missing binaries" {
     var sup = Supervisor.init(testing.allocator, .{});
     defer sup.deinit();
     try sup.addProcess("sh", &.{ "sh", "-c", "exit 3" }, .{ .initial_ms = 1, .max_failures = 1 });
-    try sup.addProcess("missing", &.{"venom-supervisor-test-no-such-binary"}, .{ .restart = .never });
+    try sup.addProcess(
+        "missing",
+        &.{"venom-supervisor-test-no-such-binary"},
+        .{ .restart = .never },
+    );
     try sup.addProcess("ok", &.{ "sh", "-c", "exit 0" }, .{});
     try settle(&sup, 5_000, Supervisor.allSettled);
     const sh = sup.find("sh").?;
@@ -854,7 +912,9 @@ test "supervisor: reap_orphans takes orphans, not other threads' children or its
 fn awaitZombie(pid: c.pid_t) !void {
     const linux = std.os.linux;
     var info: linux.siginfo_t = undefined;
-    if (linux.errno(linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOWAIT, null)) != .SUCCESS) return error.WaitFailed;
+    if (linux.errno(
+        linux.waitid(.PID, pid, &info, linux.W.EXITED | linux.W.NOWAIT, null),
+    ) != .SUCCESS) return error.WaitFailed;
 }
 
 fn expectExitCode(pid: c.pid_t, code: u8) !void {
@@ -895,6 +955,7 @@ test "supervisor: reap_orphans does nothing off the main thread" {
     defer sup.deinit();
     const OffMain = struct {
         code: ?u8 = null,
+
         // The child is this thread's, so `__WNOTHREAD` alone would find it.
         fn run(self: *@This(), s: *Supervisor) void {
             const child = c.fork();
@@ -1019,17 +1080,40 @@ fn allRunning(sup: *Supervisor) bool {
 test "supervisor: shutdown sends SIGTERM, then SIGKILL after the grace period" {
     var sup = Supervisor.init(testing.allocator, .{});
     defer sup.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [64]u8 = undefined;
+    const ready = try std.fmt.bufPrintSentinel(
+        &buf,
+        ".zig-cache/tmp/{s}/ready",
+        .{tmp.sub_path},
+        0,
+    );
     try sup.addProcess("polite", &.{ "sleep", "30" }, .{});
     // Ignores SIGTERM (its short sleeps die, the loop continues) until SIGKILL.
-    try sup.addProcess("stubborn", &.{ "sh", "-c", "trap '' TERM; while :; do sleep 0.01; done" }, .{});
+    // It creates `ready` once the trap is set.
+    try sup.addProcess(
+        "stubborn",
+        &.{ "sh", "-c", "trap '' TERM; : > \"$0\"; while :; do sleep 0.01; done", ready },
+        .{},
+    );
     try settle(&sup, 5_000, allRunning);
-    sleepMs(50); // let sh install its trap
+    const deadline = monotonicMs() + 5_000;
+    while (c.access(ready, 0) != 0) : (sleepMs(1)) {
+        if (monotonicMs() > deadline) return error.Timeout;
+    }
     const started = monotonicMs();
     sup.shutdown(300);
     const took = monotonicMs() - started;
     try testing.expect(took >= 300 and took < 5_000);
-    try testing.expectEqual(@as(u32, @backingInt(std.posix.SIG.TERM)), sup.find("polite").?.last_exit.?.signal);
-    try testing.expectEqual(@as(u32, @backingInt(std.posix.SIG.KILL)), sup.find("stubborn").?.last_exit.?.signal);
+    try testing.expectEqual(
+        @as(u32, @backingInt(std.posix.SIG.TERM)),
+        sup.find("polite").?.last_exit.?.signal,
+    );
+    try testing.expectEqual(
+        @as(u32, @backingInt(std.posix.SIG.KILL)),
+        sup.find("stubborn").?.last_exit.?.signal,
+    );
     try testing.expect(sup.allSettled());
 }
 
@@ -1054,7 +1138,12 @@ test "supervisor: status file is valid JSON and removed on deinit" {
         defer _ = c.close(fd);
         var bytes: [4096]u8 = undefined;
         const n = c.read(fd, &bytes, bytes.len);
-        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, bytes[0..@intCast(n)], .{});
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            testing.allocator,
+            bytes[0..@intCast(n)],
+            .{},
+        );
         defer parsed.deinit();
         const root = parsed.value.object;
         try testing.expectEqual(@as(i64, c.getpid()), root.get("pid").?.integer);
@@ -1067,28 +1156,54 @@ test "supervisor: status file is valid JSON and removed on deinit" {
         try testing.expect(w.get("restart_in_ms").?.integer > 0);
         sup.shutdown(1_000);
     }
+
     try testing.expect(c.access(path, 0) != 0);
 }
 
 test "supervisor: logs lifecycle through the log module" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var logger = log.Logger.init(.{ .source = "t", .stderr = &out.writer, .config = .{ .level = .debug, .stderr_level = .debug, .stderr_format = .json } });
+    var logger = log.Logger.init(
+        .{
+            .source = "t",
+            .stderr = &out.writer,
+            .config = .{ .level = .debug, .stderr_level = .debug, .stderr_format = .json },
+        },
+    );
+
     var task: Flaky = .{ .fail_first = 1 };
     var sup = Supervisor.init(testing.allocator, .{ .logger = &logger });
     defer sup.deinit();
     try sup.addThread("flaky", Task.init(&task), .{ .initial_ms = 1 });
     try settle(&sup, 5_000, Supervisor.allSettled);
     const text = out.written();
-    try testing.expect(std.mem.indexOf(u8, text, "\"msg\":\"worker exited; restarting\",\"worker\":\"flaky\",\"error\":\"Boom\",\"failures\":1,\"delay_ms\":1") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\"msg\":\"worker ended\",\"worker\":\"flaky\",\"exit\":\"ok\"") != null);
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            text,
+            "\"msg\":\"worker exited; restarting\",\"worker\":\"flaky\",\"error\":\"Boom\"," ++
+                "\"failures\":1,\"delay_ms\":1",
+        ) != null,
+    );
+
+    try testing.expect(
+        std.mem.indexOf(
+            u8,
+            text,
+            "\"msg\":\"worker ended\",\"worker\":\"flaky\",\"exit\":\"ok\"",
+        ) != null,
+    );
 }
 
 test "supervisor: SIGTERM sets the stop flag" {
     const flag = installSignalHandlers();
     defer {
         flag.store(false, .release);
-        const dfl: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+        const dfl: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
         std.posix.sigaction(.TERM, &dfl, null);
         std.posix.sigaction(.INT, &dfl, null);
     }
@@ -1104,7 +1219,11 @@ test "supervisor: SIGTERM sets the stop flag" {
 fn withHup(disposition: ?std.posix.Sigaction.handler_fn, body: *const fn () anyerror!void) !void {
     const empty = std.posix.sigemptyset();
     var saved: [3]std.posix.Sigaction = undefined;
-    const set: std.posix.Sigaction = .{ .handler = .{ .handler = disposition }, .mask = empty, .flags = 0 };
+    const set: std.posix.Sigaction = .{
+        .handler = .{ .handler = disposition },
+        .mask = empty,
+        .flags = 0,
+    };
     std.posix.sigaction(.HUP, &set, &saved[0]);
     std.posix.sigaction(.TERM, null, &saved[1]);
     std.posix.sigaction(.INT, null, &saved[2]);

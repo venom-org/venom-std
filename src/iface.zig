@@ -46,10 +46,11 @@ pub fn assertImplements(comptime VTable: type, comptime T: type) void {
                 "iface: {s}.{s} must be a function pointer, got {s}",
                 .{ @typeName(VTable), name, @typeName(FieldType) },
             ));
-            if (want.param_types.len == 0 or want.param_types[0] != *anyopaque) @compileError(std.fmt.comptimePrint(
-                "iface: {s}.{s} must take `*anyopaque` as its first parameter",
-                .{ @typeName(VTable), name },
-            ));
+            if (want.param_types.len == 0 or want.param_types[0] != *anyopaque)
+                @compileError(std.fmt.comptimePrint(
+                    "iface: {s}.{s} must take `*anyopaque` as its first parameter",
+                    .{ @typeName(VTable), name },
+                ));
             if (!@hasDecl(T, name)) @compileError(std.fmt.comptimePrint(
                 "iface: {s} does not implement {s}.{s} ({s})",
                 .{ @typeName(T), @typeName(VTable), name, @typeName(FieldType) },
@@ -76,7 +77,8 @@ pub fn assertImplements(comptime VTable: type, comptime T: type) void {
             for (got.param_types[1..], want.param_types[1..]) |g, w| {
                 if (g == null or g.? != w.?) @compileError(mismatch);
             }
-            if (got.return_type == null or got.return_type.? != want.return_type.?) @compileError(mismatch);
+            if (got.return_type == null or got.return_type.? != want.return_type.?)
+                @compileError(mismatch);
         }
     }
 }
@@ -102,7 +104,9 @@ const Greeter = struct {
     vtable: *const VTable,
 
     const VTable = struct {
-        greet: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]u8,
+        greet: *const fn (ptr: *anyopaque, gpa: std.mem.Allocator, name: []const u8) error{
+            OutOfMemory,
+        }![]u8,
         count: *const fn (ptr: *anyopaque) usize,
     };
 
@@ -111,9 +115,15 @@ const Greeter = struct {
         assertImplements(VTable, T);
         return .{ .ptr = impl, .vtable = &struct {
             const vt: VTable = .{ .greet = greetThunk, .count = countThunk };
-            fn greetThunk(ptr: *anyopaque, gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}![]u8 {
+
+            fn greetThunk(
+                ptr: *anyopaque,
+                gpa: std.mem.Allocator,
+                name: []const u8,
+            ) error{OutOfMemory}![]u8 {
                 return cast(T, ptr).greet(gpa, name);
             }
+
             fn countThunk(ptr: *anyopaque) usize {
                 return cast(T, ptr).count();
             }

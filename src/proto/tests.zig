@@ -4,29 +4,40 @@ const os = @import("os.zig");
 const c = os.c;
 const a = std.testing.allocator;
 const identity: p.Identity = .{ .name = "venom-test", .version = "0" };
+
 const Fixture = struct {
-    tmp: std.testing.TmpDir,
+    dir: @import("testing.zig").PrivateDir,
     path: [:0]u8,
+    /// The private directory the socket lives in.
     parent: [:0]u8,
+
     fn init() !Fixture {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const parent = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}", .{tmp.sub_path}, 0);
-        errdefer a.free(parent);
-        try std.testing.expectEqual(@as(c_int, 0), c.chmod(parent, 0o700));
-        return .{ .tmp = tmp, .parent = parent, .path = try std.fmt.allocPrintSentinel(a, "{s}/test.sock", .{parent}, 0) };
+        var dir = try @import("testing.zig").PrivateDir.init(a);
+        errdefer dir.deinit();
+        return .{ .dir = dir, .parent = dir.path, .path = try dir.file("test.sock") };
     }
+
     fn deinit(self: *Fixture) void {
         a.free(self.path);
-        a.free(self.parent);
-        self.tmp.cleanup();
+        self.dir.deinit();
     }
+
     fn options(self: Fixture) p.ServerOptions {
         return .{ .hello = .{ .identity = identity }, .path = .{ .socket = self.path } };
     }
+
     fn client(self: Fixture, protocol: p.Protocol, versions: []const i64) !p.Client {
-        return p.Client.init(a, .{ .tool = identity.name, .path = self.options().path, .hello = .{ .identity = identity, .versions = versions }, .protocol = protocol });
+        return p.Client.init(
+            a,
+            .{
+                .tool = identity.name,
+                .path = self.options().path,
+                .hello = .{ .identity = identity, .versions = versions },
+                .protocol = protocol,
+            },
+        );
     }
+
     fn raw(self: Fixture) !p.Connection {
         const fd = try os.socket();
         errdefer os.close(fd);
@@ -35,6 +46,7 @@ const Fixture = struct {
         return p.Connection.init(a, fd);
     }
 };
+
 fn handshake(server: *p.Server, client: *p.Client) !void {
     const deadline = os.nowMs() + 2000;
     while (os.nowMs() < deadline) {
@@ -43,6 +55,7 @@ fn handshake(server: *p.Server, client: *p.Client) !void {
     }
     return error.TestTimeout;
 }
+
 fn receive(server: *p.Server, conn: *p.Connection) !p.Message {
     const deadline = os.nowMs() + 2000;
     while (os.nowMs() < deadline) {
@@ -53,12 +66,15 @@ fn receive(server: *p.Server, conn: *p.Connection) !p.Message {
     }
     return error.TestTimeout;
 }
+
 fn expectContains(bytes: []const u8, expected: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, bytes, expected) != null);
 }
+
 const Echo = struct {
     json: usize = 0,
     binary: usize = 0,
+
     pub fn message(self: *Echo, conn: *p.Connection, msg: p.Message) anyerror!void {
         switch (msg) {
             .ndjson => |bytes| {
@@ -73,7 +89,9 @@ const Echo = struct {
             },
         }
     }
+
     pub fn closed(_: *Echo, _: *p.Connection) void {}
+
     pub fn allowFrame(_: *Echo, conn: *const p.Connection, kind: u16) bool {
         return kind == 0x100 and conn.hasCap("venom-test.bytes");
     }
@@ -93,11 +111,15 @@ test "concurrent NDJSON and binary hello, idle peer, negotiated caps, ping and r
     defer idle.deinit();
     var json = try f.client(.ndjson, &.{ 2, 1 });
     defer json.deinit();
-    var binary = try p.Client.init(a, .{ .tool = identity.name, .path = opts.path, .protocol = .binary, .hello = .{
-        .identity = identity,
-        .caps = &.{ "unknown", "venom-test.bytes" },
-        .max_frame = 8192,
-    } });
+    var binary = try p.Client.init(
+        a,
+        .{ .tool = identity.name, .path = opts.path, .protocol = .binary, .hello = .{
+            .identity = identity,
+            .caps = &.{ "unknown", "venom-test.bytes" },
+            .max_frame = 8192,
+        } },
+    );
+
     defer binary.deinit();
     try handshake(&server, &json);
     try handshake(&server, &binary);
@@ -107,7 +129,10 @@ test "concurrent NDJSON and binary hello, idle peer, negotiated caps, ping and r
     try std.testing.expect(!binary.connection.hasCap("unknown"));
     try std.testing.expectEqual(@as(usize, 3), server.connections.items.len);
     try json.connection.sendMessage(.{ .ndjson = "{\"id\":1,\"verb\":\"ping\"}" });
-    try binary.connection.sendMessage(.{ .frame = .{ .kind = 0x100, .stream = 1, .payload = "hi\x00\n" } });
+    try binary.connection.sendMessage(
+        .{ .frame = .{ .kind = 0x100, .stream = 1, .payload = "hi\x00\n" } },
+    );
+
     try expectContains((try receive(&server, &json.connection)).ndjson, "\"ok\"");
     const reply = (try receive(&server, &binary.connection)).frame;
     try std.testing.expectEqual(@as(u16, 0x100), reply.kind);
@@ -118,7 +143,11 @@ test "concurrent NDJSON and binary hello, idle peer, negotiated caps, ping and r
     try std.testing.expectEqual(@as(u16, p.Kind.pong), pong.kind);
     try std.testing.expectEqualStrings("opaque", pong.payload);
     try binary.connection.sendMessage(.{ .ndjson = "{\"id\":1,\"verb\":\"ping\"}" });
-    try std.testing.expectEqual(@as(u16, p.Kind.control), (try receive(&server, &binary.connection)).frame.kind);
+    try std.testing.expectEqual(
+        @as(u16, p.Kind.control),
+        (try receive(&server, &binary.connection)).frame.kind,
+    );
+
     try std.testing.expectEqual(@as(usize, 2), echo.json);
     try std.testing.expectEqual(@as(usize, 1), echo.binary);
 }
@@ -184,13 +213,17 @@ test "socket lock serializes live servers; stale socket recovered; permissions a
         server.audit_log.deinit();
         a.destroy(server.audit_log);
     }
+
     server.registry.deinit();
     a.destroy(server.registry);
     live = false;
     try std.testing.expectError(error.NotRunning, f.client(.ndjson, &.{1}));
     var replacement = try p.Server.init(a, f.options(), null);
     replacement.deinit();
-    try std.testing.expectError(error.FileNotFound, os.statAt(c.AT.FDCWD, f.path, c.AT.SYMLINK_NOFOLLOW));
+    try std.testing.expectError(
+        error.FileNotFound,
+        os.statAt(c.AT.FDCWD, f.path, c.AT.SYMLINK_NOFOLLOW),
+    );
 }
 
 test "refuses non-socket files, symlink sockets, insecure dirs and symlink locks" {
@@ -221,12 +254,25 @@ test "client path length and unavailable daemon errors" {
     try std.testing.expectError(error.NotRunning, f.client(.ndjson, &.{1}));
     const missing = try std.fmt.allocPrintSentinel(a, "{s}/absent/test.sock", .{f.parent}, 0);
     defer a.free(missing);
-    try std.testing.expectError(error.NotRunning, p.Client.init(a, .{ .tool = identity.name, .hello = .{ .identity = identity }, .path = .{ .socket = missing } }));
+    try std.testing.expectError(
+        error.NotRunning,
+        p.Client.init(
+            a,
+            .{
+                .tool = identity.name,
+                .hello = .{ .identity = identity },
+                .path = .{ .socket = missing },
+            },
+        ),
+    );
     const long: [108]u8 = @splat('a');
     var opts = f.options();
     opts.path.socket = &long;
     try std.testing.expectError(error.PathTooLong, p.Server.init(a, opts, null));
-    try std.testing.expectError(error.PathTooLong, p.Client.init(a, .{ .tool = identity.name, .hello = opts.hello, .path = opts.path }));
+    try std.testing.expectError(
+        error.PathTooLong,
+        p.Client.init(a, .{ .tool = identity.name, .hello = opts.hello, .path = opts.path }),
+    );
 }
 
 test "fragmented binary header uses big endian and enforces hello-first and frame limit" {
@@ -269,7 +315,9 @@ test "NDJSON preserves opening brace across fragmented hello; hello order and im
     try raw.flush();
     try server.poll(0);
     try server.poll(0);
-    try raw.queue("\"id\":\"bootstrap\",\"verb\":\"hello\",\"params\":{\"proto\":[1],\"future\":true}}\n");
+    try raw.queue(
+        "\"id\":\"bootstrap\",\"verb\":\"hello\",\"params\":{\"proto\":[1],\"future\":true}}\n",
+    );
     try expectContains((try receive(&server, &raw)).ndjson, "\"id\":\"bootstrap\"");
     try raw.sendMessage(.{ .ndjson = "{\"id\":2,\"verb\":\"hello\",\"params\":{\"proto\":[1]}}" });
     try expectContains((try receive(&server, &raw)).ndjson, "protocol.hello_order");
@@ -279,7 +327,9 @@ test "NDJSON preserves opening brace across fragmented hello; hello order and im
     try implicit.sendMessage(.{ .ndjson = "{\"id\":1,\"verb\":\"ping\"}" });
     _ = try receive(&server, &implicit);
     try std.testing.expectEqual(@as(usize, 1), echo.json);
-    try implicit.sendMessage(.{ .ndjson = "{\"id\":2,\"verb\":\"hello\",\"params\":{\"proto\":[1]}}" });
+    try implicit.sendMessage(
+        .{ .ndjson = "{\"id\":2,\"verb\":\"hello\",\"params\":{\"proto\":[1]}}" },
+    );
     try expectContains((try receive(&server, &implicit)).ndjson, "protocol.hello_order");
 }
 
@@ -300,10 +350,18 @@ test "deadlines, slow reader bound, unknown frames and graceful binary shutdown"
     try handshake(&server, &client);
     const conn = server.connections.items[0];
     conn.output_limit = 8;
-    try std.testing.expectError(error.SlowReader, conn.sendMessage(.{ .frame = .{ .kind = p.Kind.ping, .payload = "" } }));
+    try std.testing.expectError(
+        error.SlowReader,
+        conn.sendMessage(.{ .frame = .{ .kind = p.Kind.ping, .payload = "" } }),
+    );
+
     conn.output_limit = 8 * 1024 * 1024;
     try client.connection.sendMessage(.{ .frame = .{ .kind = 0x100, .payload = "" } });
-    try expectContains((try receive(&server, &client.connection)).frame.payload, "protocol.bad_frame");
+    try expectContains(
+        (try receive(&server, &client.connection)).frame.payload,
+        "protocol.bad_frame",
+    );
+
     var clean = try f.client(.binary, &.{1});
     defer clean.deinit();
     try handshake(&server, &clean);
@@ -324,7 +382,10 @@ test "runtime dir symlink is rejected even with trailing slash; missing runtime 
     var opts = f.options();
     opts.path.socket = path;
     try std.testing.expectError(error.InsecurePath, p.Server.init(a, opts, null));
-    try std.testing.expectError(error.InsecurePath, p.Client.init(a, .{ .tool = identity.name, .path = opts.path, .hello = opts.hello }));
+    try std.testing.expectError(
+        error.InsecurePath,
+        p.Client.init(a, .{ .tool = identity.name, .path = opts.path, .hello = opts.hello }),
+    );
     const created = try std.fmt.allocPrintSentinel(a, "{s}/created/test.sock", .{f.parent}, 0);
     defer a.free(created);
     opts.path.socket = created;
@@ -353,7 +414,11 @@ test "invalid hello can be retried; malformed line recovers; implicit hello is p
     raw.protocol = .ndjson;
     try raw.sendMessage(.{ .ndjson = "{bad json}" });
     try expectContains((try receive(&server, &raw)).ndjson, "protocol.parse");
-    try raw.sendMessage(.{ .ndjson = "{\"id\":1,\"verb\":\"hello\",\"params\":{\"proto\":[2],\"max_frame\":4095}}" });
+    try raw.sendMessage(
+        .{
+            .ndjson = "{\"id\":1,\"verb\":\"hello\",\"params\":{\"proto\":[2],\"max_frame\":4095}}",
+        },
+    );
     try expectContains((try receive(&server, &raw)).ndjson, "invalid_params.hello");
     try raw.sendMessage(.{ .ndjson = "{\"id\":2,\"verb\":\"hello\",\"params\":{\"proto\":[2]}}" });
     try expectContains((try receive(&server, &raw)).ndjson, "\"proto\":2");
@@ -393,12 +458,20 @@ test "slow output cannot stall healthy peers or allocate beyond queue limit" {
     try handshake(&server, &slow);
     const conn = server.connections.items[0];
     const small: c_int = 4096;
-    try std.testing.expectEqual(@as(c_int, 0), c.setsockopt(conn.fd, c.SOL.SOCKET, c.SO.SNDBUF, &small, @sizeOf(c_int)));
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        c.setsockopt(conn.fd, c.SOL.SOCKET, c.SO.SNDBUF, &small, @sizeOf(c_int)),
+    );
     const bytes = try a.alloc(u8, conn.max_frame);
     defer a.free(bytes);
     @memset(bytes, 42);
-    for (0..7) |_| try conn.sendMessage(.{ .frame = .{ .kind = 0x100, .stream = 1, .payload = bytes } });
-    try std.testing.expectError(error.SlowReader, conn.sendMessage(.{ .frame = .{ .kind = 0x100, .stream = 1, .payload = bytes } }));
+    for (0..7) |_| try conn.sendMessage(
+        .{ .frame = .{ .kind = 0x100, .stream = 1, .payload = bytes } },
+    );
+    try std.testing.expectError(
+        error.SlowReader,
+        conn.sendMessage(.{ .frame = .{ .kind = 0x100, .stream = 1, .payload = bytes } }),
+    );
     var healthy = try f.client(.ndjson, &.{1});
     defer healthy.deinit();
     try handshake(&server, &healthy);
@@ -420,7 +493,10 @@ test "graceful shutdown drains binary CLOSE and releases connections before dein
     while (server.connections.items.len != 0 and os.nowMs() < deadline) try server.poll(0);
     try std.testing.expectEqual(@as(usize, 0), server.connections.items.len);
     _ = try client.connection.read();
-    try std.testing.expectEqual(@as(u16, p.Kind.close), (try client.connection.next()).?.frame.kind);
+    try std.testing.expectEqual(
+        @as(u16, p.Kind.close),
+        (try client.connection.next()).?.frame.kind,
+    );
     try std.testing.expectError(error.AlreadyRunning, p.Server.init(a, f.options(), null));
 }
 
@@ -429,7 +505,14 @@ fn allocationLifecycle(gpa: std.mem.Allocator, f: Fixture) !void {
     opts.hello.caps = &.{"example"};
     var server = try p.Server.init(gpa, opts, null);
     defer server.deinit();
-    var client = try p.Client.init(gpa, .{ .tool = identity.name, .path = opts.path, .hello = .{ .identity = identity, .caps = &.{"example"} } });
+    var client = try p.Client.init(
+        gpa,
+        .{
+            .tool = identity.name,
+            .path = opts.path,
+            .hello = .{ .identity = identity, .caps = &.{"example"} },
+        },
+    );
     defer client.deinit();
     try handshake(&server, &client);
 }
@@ -438,6 +521,19 @@ test "allocation failures release descriptors, locks and handshake buffers" {
     var f = try Fixture.init();
     defer f.deinit();
     try std.testing.checkAllAllocationFailures(a, allocationLifecycle, .{f});
+}
+
+test "changed grant lists are judged against the product's defaults" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const product: []const p.grants.Grant = &.{.{ .right = .write, .scope = "self" }};
+    var options = f.options();
+    options.default_policy = .{ .interactive = product };
+    var server = try p.Server.init(a, options, null);
+    defer server.deinit();
+    try std.testing.expect(server.grantDiagnostics().custom_lists);
+    try server.registry.setPolicy(.{ .interactive = product });
+    try std.testing.expect(!server.grantDiagnostics().custom_lists);
 }
 
 test "owner file lifecycle, fresh secrets, binary and NDJSON token failure closes" {
@@ -454,18 +550,32 @@ test "owner file lifecycle, fresh secrets, binary and NDJSON token failure close
     try std.testing.expect(n > 0);
     try std.testing.expect(server.grantDiagnostics().owner_file);
     for ([_]p.Protocol{ .ndjson, .binary }) |protocol| {
-        var client = try p.Client.init(a, .{ .tool = identity.name, .path = f.options().path, .hello = .{ .identity = identity }, .protocol = protocol, .token = "vnt1.bad.owner.invalid" });
+        var client = try p.Client.init(
+            a,
+            .{
+                .tool = identity.name,
+                .path = f.options().path,
+                .hello = .{ .identity = identity },
+                .protocol = protocol,
+                .token = "vnt1.bad.owner.invalid",
+            },
+        );
         defer client.deinit();
         try std.testing.expectError(error.DeniedToken, handshake(&server, &client));
         try std.testing.expectEqual(p.grants.TokenFailure.invalid, client.token_failure.?);
         for (0..10) |_| try server.poll(0);
         try std.testing.expectEqual(@as(usize, 0), server.connections.items.len);
     }
+
     const old_path = try a.dupeSentinel(u8, server.owner_path, 0);
     defer a.free(old_path);
     server.deinit();
     active = false;
-    try std.testing.expectError(error.FileNotFound, os.statAt(c.AT.FDCWD, old_path, c.AT.SYMLINK_NOFOLLOW));
+    try std.testing.expectError(
+        error.FileNotFound,
+        os.statAt(c.AT.FDCWD, old_path, c.AT.SYMLINK_NOFOLLOW),
+    );
+
     var replacement = try p.Server.init(a, f.options(), null);
     defer replacement.deinit();
     const fresh_fd = c.open(replacement.owner_path, .{ .ACCMODE = .RDONLY });
@@ -521,10 +631,12 @@ test "owner token refused below a marked process, not beside it" {
         var server = p.Server.init(std.heap.c_allocator, f.options(), null) catch _exit(90);
         while (true) server.poll(50) catch _exit(91);
     }
+
     defer {
         _ = c.kill(daemon, c.SIG.KILL);
         _ = c.waitpid(daemon, null, 0);
     }
+
     const owner_path = try std.fmt.allocPrintSentinel(a, "{s}/test.owner", .{f.parent}, 0);
     defer a.free(owner_path);
     var token: [256]u8 = undefined;
@@ -537,13 +649,22 @@ test "owner token refused below a marked process, not beside it" {
             os.close(fd);
         }
     }
+
     try std.testing.expect(n > 0);
     const owner_token = token[0..@intCast(n)];
     const present = struct {
         fn call(fx: Fixture, t: ?[]const u8) !?p.grants.TokenFailure {
             const until = os.nowMs() + 5000;
             // The owner file comes before the listening socket.
-            var client = while (true) break p.Client.init(a, .{ .tool = identity.name, .path = fx.options().path, .hello = .{ .identity = identity }, .token = t }) catch |err| {
+            var client = while (true) break p.Client.init(
+                a,
+                .{
+                    .tool = identity.name,
+                    .path = fx.options().path,
+                    .hello = .{ .identity = identity },
+                    .token = t,
+                },
+            ) catch |err| {
                 if (err != error.NotRunning or os.nowMs() > until) return err;
                 continue;
             };
@@ -557,16 +678,27 @@ test "owner token refused below a marked process, not beside it" {
             return error.TestTimeout;
         }
     }.call;
+
     try std.testing.expectEqual(@as(?p.grants.TokenFailure, null), try present(f, owner_token));
     // This test's parent stands in for a manager above the peer.
     const parent = try p.process.stat(c.getppid());
-    const marker = try std.fmt.allocPrintSentinel(a, "{s}/manager-{d}-{d}", .{ f.parent, parent.ref.pid, parent.ref.start }, 0);
+    const marker = try std.fmt.allocPrintSentinel(
+        a,
+        "{s}/manager-{d}-{d}",
+        .{ f.parent, parent.ref.pid, parent.ref.start },
+        0,
+    );
+
     defer a.free(marker);
     const marked = c.open(marker, .{ .ACCMODE = .WRONLY, .CREAT = true }, @as(c.mode_t, 0o600));
     try std.testing.expect(marked >= 0);
     os.close(marked);
     defer _ = c.unlink(marker);
-    try std.testing.expectEqual(@as(?p.grants.TokenFailure, .owner_context), try present(f, owner_token));
+    try std.testing.expectEqual(
+        @as(?p.grants.TokenFailure, .owner_context),
+        try present(f, owner_token),
+    );
+
     // Only the owner token: with no credential the caller is still `unknown`.
     try std.testing.expectEqual(@as(?p.grants.TokenFailure, null), try present(f, null));
 }
@@ -577,7 +709,12 @@ test "a daemon with the subreaper is marked while it runs" {
     defer f.deinit();
     defer _ = prctl(36, @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0));
     const me = try p.process.stat(c.getpid());
-    const marker = try std.fmt.allocPrintSentinel(a, "{s}/manager-{d}-{d}", .{ f.parent, me.ref.pid, me.ref.start }, 0);
+    const marker = try std.fmt.allocPrintSentinel(
+        a,
+        "{s}/manager-{d}-{d}",
+        .{ f.parent, me.ref.pid, me.ref.start },
+        0,
+    );
     defer a.free(marker);
     var options = f.options();
     options.subreaper = true;
@@ -585,15 +722,25 @@ test "a daemon with the subreaper is marked while it runs" {
     const st = try os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW);
     try std.testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
     server.deinit();
-    try std.testing.expectError(error.FileNotFound, os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW));
+    try std.testing.expectError(
+        error.FileNotFound,
+        os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW),
+    );
 }
+
 test "a daemon with the subreaper can start unmarked and toggle its marker" {
     if (!os.is_linux) return error.SkipZigTest;
     var f = try Fixture.init();
     defer f.deinit();
     defer _ = prctl(36, @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0), @as(c_ulong, 0));
     const me = try p.process.stat(c.getpid());
-    const marker = try std.fmt.allocPrintSentinel(a, "{s}/manager-{d}-{d}", .{ f.parent, me.ref.pid, me.ref.start }, 0);
+    const marker = try std.fmt.allocPrintSentinel(
+        a,
+        "{s}/manager-{d}-{d}",
+        .{ f.parent, me.ref.pid, me.ref.start },
+        0,
+    );
+
     defer a.free(marker);
     var options = f.options();
     options.subreaper = true;
@@ -601,7 +748,11 @@ test "a daemon with the subreaper can start unmarked and toggle its marker" {
     var server = try p.Server.init(a, options, null);
     var running = true;
     defer if (running) server.deinit();
-    try std.testing.expectError(error.FileNotFound, os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW));
+    try std.testing.expectError(
+        error.FileNotFound,
+        os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW),
+    );
+
     try std.testing.expect(server.grantDiagnostics().subreaper);
     try std.testing.expect(!server.grantDiagnostics().manager_marker);
     try server.setManagerMarker(true);
@@ -612,11 +763,18 @@ test "a daemon with the subreaper can start unmarked and toggle its marker" {
     try server.setManagerMarker(true);
     try server.setManagerMarker(false);
     try server.setManagerMarker(false);
-    try std.testing.expectError(error.FileNotFound, os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW));
+    try std.testing.expectError(
+        error.FileNotFound,
+        os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW),
+    );
+
     try server.setManagerMarker(true);
     running = false;
     server.deinit();
-    try std.testing.expectError(error.FileNotFound, os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW));
+    try std.testing.expectError(
+        error.FileNotFound,
+        os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW),
+    );
 }
 
 test "a marker on a daemon without the subreaper is kept until deinit" {
@@ -624,14 +782,25 @@ test "a marker on a daemon without the subreaper is kept until deinit" {
     var f = try Fixture.init();
     defer f.deinit();
     const me = try p.process.stat(c.getpid());
-    const marker = try std.fmt.allocPrintSentinel(a, "{s}/manager-{d}-{d}", .{ f.parent, me.ref.pid, me.ref.start }, 0);
+    const marker = try std.fmt.allocPrintSentinel(
+        a,
+        "{s}/manager-{d}-{d}",
+        .{ f.parent, me.ref.pid, me.ref.start },
+        0,
+    );
     defer a.free(marker);
     var server = try p.Server.init(a, f.options(), null);
-    try std.testing.expectError(error.FileNotFound, os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW));
+    try std.testing.expectError(
+        error.FileNotFound,
+        os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW),
+    );
     try server.setManagerMarker(true);
     _ = try os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW);
     server.deinit();
-    try std.testing.expectError(error.FileNotFound, os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW));
+    try std.testing.expectError(
+        error.FileNotFound,
+        os.statAt(c.AT.FDCWD, marker, c.AT.SYMLINK_NOFOLLOW),
+    );
 }
 
 extern "c" fn prctl(c_int, ...) c_int;
@@ -650,30 +819,40 @@ test "a process principal survives a restart while its process lives" {
     if (live == 0) while (true) {
         _ = pause();
     };
+
     defer {
         _ = c.kill(live, .KILL);
         _ = c.waitpid(live, null, 0);
     }
+
     const view = fork();
     if (view == 0) while (true) {
         _ = pause();
     };
+
     defer {
         _ = c.kill(view, .KILL);
         _ = c.waitpid(view, null, 0);
     }
+
     const dead = fork();
     if (dead == 0) while (true) {
         _ = pause();
     };
+
     var dead_reaped = false;
     defer if (!dead_reaped) {
         _ = c.kill(dead, .KILL);
         _ = c.waitpid(dead, null, 0);
     };
+
     const now = p.grants.nowSeconds();
     const human: p.grants.Identity = .{ .principal = p.grants.owner };
-    const gs = [_]p.grants.Grant{ .{ .right = .read, .scope = "*" }, .{ .right = .spawn, .scope = "*" } };
+    const gs = [_]p.grants.Grant{
+        .{ .right = .read, .scope = "*" },
+        .{ .right = .spawn, .scope = "*" },
+    };
+
     const dead_ref = (try p.process.stat(dead)).ref;
     const live_ref = (try p.process.stat(live)).ref;
     var bound_name: [:0]u8 = undefined;
@@ -681,20 +860,52 @@ test "a process principal survives a restart while its process lives" {
         var server = try p.Server.init(a, f.options(), null);
         defer server.deinit();
         bound_name = try a.dupeSentinel(u8, server.bound_path, 0);
-        const parent = try server.registry.issueChild(human, .{ .kind = .process, .root = live_ref, .grants = &gs, .label = "control pane", .namespace = "person" }, now);
+        const parent = try server.registry.issueChild(
+            human,
+            .{
+                .kind = .process,
+                .root = live_ref,
+                .grants = &gs,
+                .label = "control pane",
+                .namespace = "person",
+            },
+            now,
+        );
         a.free(parent.token);
         // A child stays under its parent; one that dies, or holds admin, does not come back.
-        const child = try server.registry.issueChild(.{ .principal = parent.principal, .floor = .{ .bound = parent.principal } }, .{ .kind = .process, .root = (try p.process.stat(view)).ref, .grants = &.{.{ .right = .read, .scope = "*" }}, .label = "view" }, now);
+        const child = try server.registry.issueChild(
+            .{ .principal = parent.principal, .floor = .{ .bound = parent.principal } },
+            .{
+                .kind = .process,
+                .root = (try p.process.stat(view)).ref,
+                .grants = &.{.{ .right = .read, .scope = "*" }},
+                .label = "view",
+            },
+            now,
+        );
         a.free(child.token);
-        const gone = try server.registry.issueChild(human, .{ .kind = .process, .root = dead_ref, .grants = &gs }, now);
+        const gone = try server.registry.issueChild(
+            human,
+            .{ .kind = .process, .root = dead_ref, .grants = &gs },
+            now,
+        );
         a.free(gone.token);
-        const admin = try server.registry.issueChild(human, .{ .kind = .process, .root = .{ .pid = 1, .start = (try p.process.stat(1)).ref.start }, .grants = &.{.{ .right = .admin, .scope = "*" }} }, now);
+        const admin = try server.registry.issueChild(
+            human,
+            .{
+                .kind = .process,
+                .root = .{ .pid = 1, .start = (try p.process.stat(1)).ref.start },
+                .grants = &.{.{ .right = .admin, .scope = "*" }},
+            },
+            now,
+        );
         a.free(admin.token);
         // A token in the registry is not kept.
         const token = try server.registry.issueChild(human, .{ .grants = &gs }, now);
         a.free(token.token);
         try server.poll(0);
     }
+
     defer a.free(bound_name);
     const st = try os.statAt(c.AT.FDCWD, bound_name, c.AT.SYMLINK_NOFOLLOW);
     try std.testing.expectEqual(@as(u32, 0o600), st.mode & 0o777);
@@ -739,8 +950,15 @@ test "a process principal survives a restart while its process lives" {
         }
         try std.testing.expectEqual(@as(usize, 2), restored);
     }
+
     // Forged or odd files restore nothing and don't stop the daemon.
-    const forged = try std.fmt.allocPrint(a, "[{{\"id\":5,\"parent\":0,\"pid\":{d},\"start\":{d},\"grants\":[{{\"right\":\"admin\",\"scope\":\"*\"}}]}}]", .{ live_ref.pid, live_ref.start });
+    const forged = try std.fmt.allocPrint(
+        a,
+        "[{{\"id\":5,\"parent\":0,\"pid\":{d},\"start\":{d},\"grants\":[{{\"right\":\"admin\"," ++
+            "\"scope\":\"*\"}}]}}]",
+        .{ live_ref.pid, live_ref.start },
+    );
+
     defer a.free(forged);
     for ([_][]const u8{ "not json", forged }) |bytes| {
         const fd = c.open(bound_name, .{ .ACCMODE = .WRONLY, .TRUNC = true });

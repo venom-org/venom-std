@@ -3,9 +3,10 @@
 //! with a socket in that directory refuses its owner token to anything below a
 //! marked process. A marker only ever denies, so forging one costs nothing, and
 //! one left by a crash matches no live process.
+
 const std = @import("std");
 const os = @import("os.zig");
-const proc = @import("process.zig");
+const proc = @import("sys").process;
 const c = os.c;
 
 const Name = [64:0]u8;
@@ -22,7 +23,12 @@ fn selfRef() !proc.Ref {
 pub fn mark(dir: c.fd_t) !void {
     var buf: Name = undefined;
     const name = try nameOf(&buf, try selfRef());
-    const fd = c.openat(dir, name, .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true }, @as(c.mode_t, 0o600));
+    const fd = c.openat(
+        dir,
+        name,
+        .{ .ACCMODE = .WRONLY, .CREAT = true, .NOFOLLOW = true, .CLOEXEC = true },
+        @as(c.mode_t, 0o600),
+    );
     if (fd < 0) return error.InsecurePath;
     os.close(fd);
 }

@@ -10,7 +10,8 @@
 //!   shared local bootstrap and `ping`), sorted by wire name, with all
 //!   verb-schema member defaults expanded (`params`, `errors`, `examples` are
 //!   always arrays; `streams`, `exit`, field `required` and error `data` are
-//!   always present). Shared verbs carry `bundle`:
+//!   always present; `resource`, the one resource the grant applies to, only
+//!   when the verb has one). Shared verbs carry `bundle`:
 //!   `{"name":…,"version":1,"dispatch":"local"|"remote"}`;
 //! - field `default` values and example `params`/`result` are embedded as
 //!   JSON values; example params have defaults inserted, like requests;
@@ -23,6 +24,7 @@
 //! integers (negative zero is 0); others use the shortest round-trip digits,
 //! laid out as ECMAScript `Number.prototype.toString` does, except that a
 //! positive exponent has no `+` (`1e21`, `1.5e-7`, `0.000001`).
+
 const std = @import("std");
 const proto = @import("proto");
 const shared = @import("shared.zig");
@@ -92,12 +94,24 @@ pub fn manifest(comptime G: type, arena: Allocator) !Value {
     });
 }
 
-const config_verbs = [_][]const u8{ "config.check", "config.get", "config.reload", "config.schema", "config.set" };
+const config_verbs = [_][]const u8{
+    "config.check",
+    "config.get",
+    "config.reload",
+    "config.schema",
+    "config.set",
+    "config.unset",
+};
 
 /// The shared bundle a wire name belongs to, or null for product verbs.
 pub fn bundle(name: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, name, "ping")) return "protocol";
-    for (shared.local ++ shared.remote) |v| if (std.mem.eql(u8, v.name, name)) return "agent-contract";
+    if (std.mem.eql(u8, name, "ping") or std.mem.eql(u8, name, proto.listing.name))
+        return "protocol";
+    for (shared.local ++ shared.remote) |v| if (std.mem.eql(
+        u8,
+        v.name,
+        name,
+    )) return "agent-contract";
     if (proto.grant_verbs.find(name) != null) return "grants";
     for (config_verbs) |c| if (std.mem.eql(u8, c, name)) return "config";
     if (std.mem.eql(u8, name, "events")) return "events";
@@ -116,27 +130,37 @@ fn verbValue(a: Allocator, v: *const s.Verb, examples: anytype) !Value {
         .{ "summary", .{ .string = e.summary } },
         .{ "data", try typeValue(a, e.data orelse .{ .kind = .object, .fields = &.{} }) },
     }));
+
     try map.put(a, "errors", .{ .array = errors });
     try map.put(a, "grant", .{ .string = @tagName(v.grant) });
+    if (v.resource) |r| try map.put(a, "resource", .{ .string = r });
     try map.put(a, "streams", .{ .bool = v.streams });
     if (v.item) |item| try map.put(a, "item", try typeValue(a, item));
     try map.put(a, "exit", switch (v.exit) {
         .standard => try object(a, &.{.{ "kind", .{ .string = "standard" } }}),
-        .result => |field| try object(a, &.{ .{ "kind", .{ .string = "result" } }, .{ "field", .{ .string = field } } }),
+        .result => |field| try object(
+            a,
+            &.{ .{ "kind", .{ .string = "result" } }, .{ "field", .{ .string = field } } },
+        ),
     });
+
     var list: std.json.Array = .init(a);
     for (examples) |e| if (std.mem.eql(u8, e.verb, v.name)) {
         var params = try parse(a, e.params);
         // Examples are stored as declared; normalization inserts defaults.
         if (try s.validateParams(a, v.params, &params) != null) return error.InvalidExample;
-        try list.append(try object(a, &.{ .{ "params", params }, .{ "result", try parse(a, e.result) } }));
+        try list.append(
+            try object(a, &.{ .{ "params", params }, .{ "result", try parse(a, e.result) } }),
+        );
     };
+
     try map.put(a, "examples", .{ .array = list });
     if (bundle(v.name)) |name| try map.put(a, "bundle", try object(a, &.{
         .{ "name", .{ .string = name } },
         .{ "version", .{ .integer = bundle_version } },
         .{ "dispatch", .{ .string = if (shared.isLocal(v.name)) "local" else "remote" } },
     }));
+
     return .{ .object = map };
 }
 
@@ -148,7 +172,14 @@ fn fieldsValue(a: Allocator, fields: []const s.Field) error{ OutOfMemory, Invali
         try map.put(a, "summary", .{ .string = f.summary });
         try map.put(a, "type", try typeValue(a, f.type));
         try map.put(a, "required", .{ .bool = f.required });
-        if (f.default) |text| try map.put(a, "default", parse(a, text) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidDefault);
+        if (f.default) |text| try map.put(
+            a,
+            "default",
+            parse(a, text) catch |err| return if (err == error.OutOfMemory)
+                error.OutOfMemory
+            else
+                error.InvalidDefault,
+        );
         try array.append(.{ .object = map });
     }
     return .{ .array = array };
@@ -159,9 +190,16 @@ fn typeValue(a: Allocator, t: s.Type) error{ OutOfMemory, InvalidDefault }!Value
     try map.put(a, "kind", .{ .string = @tagName(t.kind) });
     if (t.nullable) try map.put(a, "nullable", .{ .bool = true });
     if (t.choices) |choices| try map.put(a, "choices", try strings(a, choices));
-    for ([_]struct { []const u8, ?f64 }{ .{ "min", t.min }, .{ "max", t.max } }) |bound| if (bound[1]) |b| {
+    for ([_]struct {
+        []const u8,
+        ?f64,
+    }{ .{ "min", t.min }, .{ "max", t.max } }) |bound| if (bound[1]) |b| {
         // `check` keeps integer bounds integral and within ±2^53.
-        try map.put(a, bound[0], if (t.kind == .integer) .{ .integer = @intFromFloat(b) } else .{ .float = b });
+        try map.put(
+            a,
+            bound[0],
+            if (t.kind == .integer) .{ .integer = @intFromFloat(b) } else .{ .float = b },
+        );
     };
     if (t.items) |items| try map.put(a, "items", try typeValue(a, items.*));
     if (t.comma_list) try map.put(a, "comma_list", .{ .bool = true });
@@ -174,13 +212,20 @@ fn object(a: Allocator, members: []const struct { []const u8, Value }) !Value {
     for (members) |m| try map.put(a, m[0], m[1]);
     return .{ .object = map };
 }
+
 fn strings(a: Allocator, items: []const []const u8) !Value {
     var array: std.json.Array = .init(a);
     for (items) |item| try array.append(.{ .string = item });
     return .{ .array = array };
 }
+
 fn parse(a: Allocator, text: []const u8) !Value {
-    return std.json.parseFromSliceLeaky(Value, a, text, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+    return std.json.parseFromSliceLeaky(
+        Value,
+        a,
+        text,
+        .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" },
+    );
 }
 
 /// Write `value` as canonical JSON (sorted keys, no whitespace). `scratch` holds key orderings.
@@ -190,7 +235,10 @@ pub fn writeCanonical(scratch: Allocator, w: *std.Io.Writer, value: Value) !void
         .bool => |b| try w.writeAll(if (b) "true" else "false"),
         .integer => |i| try w.print("{d}", .{i}),
         .float => |f| try writeNumber(w, f),
-        .number_string => |text| try writeNumber(w, std.fmt.parseFloat(f64, text) catch return error.InvalidNumber),
+        .number_string => |text| try writeNumber(
+            w,
+            std.fmt.parseFloat(f64, text) catch return error.InvalidNumber,
+        ),
         .string => |text| try writeString(w, text),
         .array => |array| {
             try w.writeByte('[');
@@ -247,6 +295,7 @@ pub fn writeNumber(w: *std.Io.Writer, x: f64) !void {
         digits_buf[k] = ch;
         k += 1;
     };
+
     // Ryu output has no trailing zeros in the mantissa except a lone "0".
     while (k > 1 and digits_buf[k - 1] == '0') k -= 1;
     const digits = digits_buf[0..k];

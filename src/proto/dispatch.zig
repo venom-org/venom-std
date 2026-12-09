@@ -10,9 +10,9 @@
 //! daemon loop via `dispatcher.get(ticket)`. `get` returns null once the call
 //! has ended (answered, cancelled, or its connection closed), so a stale
 //! ticket is always safe; a `*Call` must not be kept across reactor turns.
+
 const std = @import("std");
 const iface = @import("iface");
-const os = @import("os.zig");
 const wire = @import("wire.zig");
 const server = @import("server.zig");
 const errors = @import("errors.zig");
@@ -20,6 +20,9 @@ const schema = @import("schema.zig");
 const Connection = wire.Connection;
 const grants = @import("grants.zig");
 const grant_verbs = @import("grant_verbs.zig");
+const listing = @import("listing.zig");
+const catalog = @import("event_catalog.zig");
+const json = @import("json.zig");
 const Value = std.json.Value;
 
 /// Names one in-flight call for its whole life; never reused.
@@ -37,12 +40,14 @@ pub const Id = union(enum) {
             else => null,
         };
     }
+
     pub fn eql(a: Id, b: Id) bool {
         return switch (a) {
             .integer => |i| b == .integer and b.integer == i,
             .string => |s| b == .string and std.mem.eql(u8, b.string, s),
         };
     }
+
     pub fn jsonStringify(self: Id, jws: anytype) !void {
         switch (self) {
             inline else => |v| try jws.write(v),
@@ -60,7 +65,12 @@ pub const Parsed = union(enum) {
 /// input, only on allocation. Strings are copied, so the result outlives
 /// `line`.
 pub fn parseRequest(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!Parsed {
-    const value = std.json.parseFromSliceLeaky(Value, arena, line, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        Value,
+        arena,
+        line,
+        .{ .allocate = .alloc_always },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .rejected = .{ .id = null, .code = "protocol.parse" } },
     };
@@ -69,7 +79,8 @@ pub fn parseRequest(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
         return .{ .rejected = .{ .id = null, .code = "protocol.invalid_request" } };
     const verb = value.object.get("verb") orelse .null;
     const params = value.object.get("params") orelse Value{ .object = .empty };
-    if (verb != .string or params != .object) return .{ .rejected = .{ .id = id, .code = "protocol.invalid_request" } };
+    if (verb != .string or params != .object)
+        return .{ .rejected = .{ .id = id, .code = "protocol.invalid_request" } };
     return .{ .request = .{ .id = id, .verb = verb.string, .params = params } };
 }
 
@@ -89,6 +100,7 @@ pub const VerbHandler = struct {
         iface.assertImplements(VTable, T);
         return .{ .ptr = impl, .vtable = &struct {
             const vt: VTable = .{ .call = call };
+
             fn call(ptr: *anyopaque, c: *Call) anyerror!void {
                 return iface.cast(T, ptr).call(c);
             }
@@ -100,17 +112,18 @@ pub const VerbHandler = struct {
     /// live as long as the call.
     pub fn typed(comptime Params: type, impl: anytype) VerbHandler {
         const T = @typeInfo(@TypeOf(impl)).pointer.child;
-        iface.assertImplements(struct { call: *const fn (*anyopaque, *Call, Params) anyerror!void }, T);
+        iface.assertImplements(
+            struct { call: *const fn (*anyopaque, *Call, Params) anyerror!void },
+            T,
+        );
         return .{
             .ptr = impl,
             .vtable = &struct {
                 const vt: VTable = .{ .call = call };
+
                 fn call(ptr: *anyopaque, c: *Call) anyerror!void {
-                    const params = std.json.parseFromValueLeaky(Params, c.arena(), c.params, .{ .ignore_unknown_fields = true }) catch |err| {
-                        if (err == error.OutOfMemory) return err;
-                        // The Zig type disagrees with the schema: a daemon bug.
-                        return c.fail("internal.params", "handler params type does not match the verb schema", .{ .type = @typeName(Params) });
-                    };
+                    const params = c.decode(Params) catch |err|
+                        return if (err == error.InvalidParams) {} else err;
                     return iface.cast(T, ptr).call(c, params);
                 }
             }.vt,
@@ -126,6 +139,9 @@ pub const Options = struct {
     frames: ?server.Handler = null,
     /// In-flight calls allowed per connection; more get `unavailable.busy`.
     max_inflight: usize = 1024,
+    /// Event types `protocol.get` lists: the product's event log catalog.
+    /// Null lists the shared catalog when the schema has an `events` verb.
+    events: ?[]const catalog.Entry = null,
 };
 
 /// An in-flight request. Valid until it is finished or cancelled, and never
@@ -144,13 +160,29 @@ pub const Call = struct {
 
     /// Call before looking up a resource. false means the call has ended.
     pub fn authorize(self: *Call, right: grants.Right, resource: grants.Resource) !bool {
-        const allowed = if (self.conn.registry) |r| r.allows(self.conn.identity, right, resource, grants.nowSeconds()) else right == .none or right == .read;
+        const allowed = if (self.conn.registry) |r|
+            r.allows(self.conn.identity, right, resource, grants.nowSeconds())
+        else
+            right == .none or
+                right == .read;
         if (allowed) return true;
         var principal_buf: [24]u8 = undefined;
         const code = denialCode(right);
-        const resource_name = try std.fmt.allocPrint(self.arena(), "{s}:{s}", .{ resource.kind, resource.id });
+        const resource_name = try std.fmt.allocPrint(
+            self.arena(),
+            "{s}:{s}",
+            .{ resource.kind, resource.id },
+        );
         self.audit_resource = resource_name;
-        try self.fail(code, "caller lacks the required grant", .{ .right = @tagName(right), .resource = resource_name, .principal = grants.name(self.conn.identity.principal, &principal_buf) });
+        try self.fail(
+            code,
+            "caller lacks the required grant",
+            .{
+                .right = @tagName(right),
+                .resource = resource_name,
+                .principal = grants.name(self.conn.identity.principal, &principal_buf),
+            },
+        );
         return false;
     }
 
@@ -164,6 +196,47 @@ pub const Call = struct {
     /// Memory that lives exactly as long as the call.
     pub fn arena(self: *Call) std.mem.Allocator {
         return self.arena_state.allocator();
+    }
+
+    /// A string param; null when absent. The schema has checked its type.
+    pub fn str(self: *const Call, key: []const u8) ?[]const u8 {
+        return json.str(self.params, key);
+    }
+
+    /// An integer param; null when absent.
+    pub fn int(self: *const Call, key: []const u8) ?i64 {
+        return json.int(self.params, key);
+    }
+
+    /// A boolean param; false when absent.
+    pub fn flag(self: *const Call, key: []const u8) bool {
+        return json.flag(self.params, key);
+    }
+
+    /// The items of an array param; empty when absent.
+    pub fn list(self: *const Call, key: []const u8) []const Value {
+        const v = json.get(self.params, key) orelse return &.{};
+        return if (v == .array) v.array.items else &.{};
+    }
+
+    /// The params decoded into `T`, in the call's arena. When `T` disagrees
+    /// with the verb's schema (a daemon bug) the call ends with
+    /// `internal.params` and error.InvalidParams is returned.
+    pub fn decode(self: *Call, comptime T: type) !T {
+        return std.json.parseFromValueLeaky(
+            T,
+            self.arena(),
+            self.params,
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try self.fail(
+                "internal.params",
+                "handler params type does not match the verb schema",
+                .{ .type = @typeName(T) },
+            );
+            return error.InvalidParams;
+        };
     }
 
     /// Send one `item` of a streaming verb. `value` must match the verb's
@@ -181,15 +254,17 @@ pub const Call = struct {
         };
     }
 
-    /// Finish the call with a result matching the verb's `result` type. On a
-    /// schema mismatch the client gets `internal.result` and
-    /// error.InvalidResult is returned. On error.OutOfMemory the call stays
-    /// open; otherwise it has ended and `self` is invalid.
+    /// Finish the call with a result matching the verb's `result` type. A
+    /// result too large for the connection's `max_frame` ends the call with
+    /// `unsupported.result_size` instead, and returns normally. On a schema
+    /// mismatch the client gets `internal.result` and error.InvalidResult is
+    /// returned. On error.OutOfMemory the call stays open; otherwise it has
+    /// ended and `self` is invalid.
     pub fn ok(self: *Call, value: anytype) !void {
         const d = self.dispatcher;
         const bytes = try self.payload(self.verb.result, value);
         defer d.gpa.free(bytes);
-        try self.finish("ok", bytes);
+        self.finish("ok", bytes) catch |err| if (err != error.TooLarge) return err;
     }
 
     /// Finish the call with an error. `code` must be a known-class code
@@ -198,7 +273,14 @@ pub const Call = struct {
     pub fn fail(self: *Call, code: []const u8, message: []const u8, data: anytype) !void {
         std.debug.assert(errors.knownCode(code));
         const d = self.dispatcher;
-        if (std.mem.startsWith(u8, code, "denied.")) if (self.conn.registry) |r| r.denied(self.conn.identity, self.verb.name, self.verb.grant, code, self.audit_resource);
+        if (std.mem.startsWith(u8, code, "denied."))
+            if (self.conn.registry) |r| r.denied(
+                self.conn.identity,
+                self.verb.name,
+                self.verb.grant,
+                code,
+                self.audit_resource,
+            );
         const bytes = try encodeError(d.gpa, code, message, data);
         defer d.gpa.free(bytes);
         try self.finish("error", bytes);
@@ -220,14 +302,17 @@ pub const Call = struct {
         if (err == error.OutOfMemory) return;
         const d = self.dispatcher;
         if (err == error.TooLarge) {
-            if (encodeError(d.gpa, if (std.mem.eql(u8, self.verb.name, "events")) "unsupported.event_size" else "internal.too_large", "response exceeds max_frame", null)) |bytes| {
+            const code = if (std.mem.eql(u8, self.verb.name, "events"))
+                "unsupported.event_size"
+            else
+                "unsupported.result_size";
+            if (encodeError(d.gpa, code, errors.defaultMessage(code), struct {}{})) |bytes| {
                 defer d.gpa.free(bytes);
                 d.respond(self.conn, self.id_json, "error", bytes) catch {};
             } else |_| {}
         } else if (err == error.SlowReader) {
             // A peer that does not read its responses is closed.
-            self.conn.closing = true;
-            self.conn.deadline_ms = os.nowMs() + 10_000;
+            self.conn.beginClose();
         }
         d.end(self);
     }
@@ -235,7 +320,7 @@ pub const Call = struct {
     /// Encode `value` and check it against `t`.
     fn payload(self: *Call, t: schema.Type, value: anytype) ![]u8 {
         const d = self.dispatcher;
-        const bytes = try encode(d.gpa, value);
+        const bytes = try json.omitNull(d.gpa, value);
         errdefer d.gpa.free(bytes);
         var scratch = std.heap.ArenaAllocator.init(d.gpa);
         defer scratch.deinit();
@@ -247,7 +332,12 @@ pub const Call = struct {
         var path: schema.Path = .{ .gpa = a };
         if (try schema.validateValue(a, t, &parsed, &path, false)) |failure| {
             const msg = errors.defaultMessage("internal.result");
-            const err_bytes = try encodeError(d.gpa, "internal.result", msg, .{ .param = failure.path, .reason = @tagName(failure.detail) });
+            const err_bytes = try encodeError(
+                d.gpa,
+                "internal.result",
+                msg,
+                .{ .param = failure.path, .reason = @tagName(failure.detail) },
+            );
             defer d.gpa.free(err_bytes);
             d.respond(self.conn, self.id_json, "error", err_bytes) catch {};
             d.end(self);
@@ -258,6 +348,7 @@ pub const Call = struct {
 };
 
 const Key = struct { conn: *Connection, id: Id };
+
 const KeyContext = struct {
     pub fn hash(_: KeyContext, k: Key) u64 {
         var h = std.hash.Wyhash.init(@intFromPtr(k.conn));
@@ -273,6 +364,7 @@ const KeyContext = struct {
         }
         return h.final();
     }
+
     pub fn eql(_: KeyContext, a: Key, b: Key) bool {
         return a.conn == b.conn and a.id.eql(b.id);
     }
@@ -288,13 +380,24 @@ pub const Dispatcher = struct {
     options: Options,
     next_ticket: Ticket = 1,
     calls: std.AutoArrayHashMapUnmanaged(Ticket, *Call) = .empty,
-    ids: std.HashMapUnmanaged(Key, Ticket, KeyContext, std.hash_map.default_max_load_percentage) = .empty,
+    ids: std.HashMapUnmanaged(
+        Key,
+        Ticket,
+        KeyContext,
+        std.hash_map.default_max_load_percentage,
+    ) = .empty,
     counts: std.AutoHashMapUnmanaged(*Connection, usize) = .empty,
 
     /// Validate `model` and bind exactly one handler to each of its verbs.
     /// A missing, unknown or repeated binding is an error; `diag.verb` names
     /// it. `model` must outlive the dispatcher.
-    pub fn init(gpa: std.mem.Allocator, model: *const schema.Schema, bindings: []const Binding, options: Options, diag: ?*schema.Diagnostic) !Dispatcher {
+    pub fn init(
+        gpa: std.mem.Allocator,
+        model: *const schema.Schema,
+        bindings: []const Binding,
+        options: Options,
+        diag: ?*schema.Diagnostic,
+    ) !Dispatcher {
         var scratch: schema.Diagnostic = .{};
         const d = diag orelse &scratch;
         try schema.check(model, d);
@@ -310,6 +413,10 @@ pub const Dispatcher = struct {
             };
             if (grant_verbs.find(verb.name)) |shared| {
                 if (found != null or verb.grant != shared.grant) return error.InvalidSharedVerb;
+                slot.* = null;
+            } else if (std.mem.eql(u8, verb.name, listing.name)) {
+                if (found != null or verb.grant != listing.verb.grant)
+                    return error.InvalidSharedVerb;
                 slot.* = null;
             } else slot.* = found orelse return error.MissingHandler;
         }
@@ -363,9 +470,12 @@ pub const Dispatcher = struct {
         var i: usize = 0;
         while (i < self.calls.count()) {
             const active = self.calls.values()[i];
-            if (active.verb.streams and gate(active.conn, active.verb.grant) != null) {
+            if (active.verb.streams and gate(active.conn, active.verb) != null) {
                 const ticket = active.ticket;
-                const code = if (std.mem.eql(u8, active.verb.name, "events")) "denied.event_scope" else denialCode(active.verb.grant);
+                const code = if (std.mem.eql(u8, active.verb.name, "events"))
+                    "denied.event_scope"
+                else
+                    denialCode(active.verb.grant);
                 active.fail(code, "stream authorization revoked", null) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     if (self.get(ticket)) |open| self.end(open);
@@ -401,66 +511,140 @@ pub const Dispatcher = struct {
     // --- internals ---
 
     fn request(self: *Dispatcher, conn: *Connection, line: []const u8) !void {
-        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        // Parse straight into the call's own arena: parsed arrays and
+        // objects keep the allocator they were built with, so the arena
+        // must never be copied after `allocator()` was taken.
+        const call = try self.gpa.create(Call);
+        call.arena_state = .init(self.gpa);
         var adopted = false;
-        defer if (!adopted) arena_state.deinit();
-        const arena = arena_state.allocator();
+        defer if (!adopted) {
+            call.arena_state.deinit();
+            self.gpa.destroy(call);
+        };
+        const arena = call.arena();
 
         const req = switch (try parseRequest(arena, line)) {
-            .rejected => |r| return self.reject(conn, r.id, r.code, errors.defaultMessage(r.code), null),
+            .rejected => |r| return self.reject(
+                conn,
+                r.id,
+                r.code,
+                errors.defaultMessage(r.code),
+                null,
+            ),
             .request => |req| req,
         };
         var params = req.params;
         if (self.ids.contains(.{ .conn = conn, .id = req.id }))
-            return self.reject(conn, req.id, "protocol.duplicate_id", errors.defaultMessage("protocol.duplicate_id"), .{ .id = req.id });
+            return self.reject(
+                conn,
+                req.id,
+                "protocol.duplicate_id",
+                errors.defaultMessage("protocol.duplicate_id"),
+                .{ .id = req.id },
+            );
 
         if (std.mem.eql(u8, req.verb, "ping")) {
-            if (try schema.validateParams(arena, &.{}, &params)) |f| return self.rejectParams(conn, req.id, f);
+            if (try schema.validateParams(
+                arena,
+                &.{},
+                &params,
+            )) |f| return self.rejectParams(conn, req.id, f);
             return self.reply(conn, req.id, "ok", "{}");
         }
         if (std.mem.eql(u8, req.verb, "cancel")) return self.cancel(conn, req.id, params);
         if (std.mem.eql(u8, req.verb, "hello"))
-            return self.reject(conn, req.id, "protocol.hello_order", errors.defaultMessage("protocol.hello_order"), null);
+            return self.reject(
+                conn,
+                req.id,
+                "protocol.hello_order",
+                errors.defaultMessage("protocol.hello_order"),
+                null,
+            );
 
         const verb = self.schema.find(req.verb) orelse grant_verbs.find(req.verb) orelse
-            return self.reject(conn, req.id, "unsupported.verb", "unknown verb", .{ .verb = req.verb });
-        const denial = gate(conn, verb.grant);
-        if (verb.grant == .admin) if (conn.audit) |log| log.record(.{ .event = "admin", .principal = conn.identity.principal, .pid = conn.identity.peer_pid, .verb = verb.name, .right = verb.grant, .code = denial });
+            (if (std.mem.eql(u8, req.verb, listing.name)) &listing.verb else null) orelse
+            return self.reject(
+                conn,
+                req.id,
+                "unsupported.verb",
+                "unknown verb",
+                .{ .verb = req.verb },
+            );
+        const denial = gate(conn, verb);
+        if (verb.grant == .admin)
+            if (conn.audit) |log| log.record(
+                .{
+                    .event = "admin",
+                    .principal = conn.identity.principal,
+                    .pid = conn.identity.peer_pid,
+                    .verb = verb.name,
+                    .right = verb.grant,
+                    .code = denial,
+                },
+            );
         if (denial) |code| {
-            if (conn.registry) |r| r.denied(conn.identity, verb.name, verb.grant, code, null);
+            if (conn.registry) |r| r.denied(
+                conn.identity,
+                verb.name,
+                verb.grant,
+                code,
+                verb.resource,
+            );
             var principal_buf: [24]u8 = undefined;
-            return self.reject(conn, req.id, code, "caller lacks the required grant", .{ .right = @tagName(verb.grant), .principal = grants.name(conn.identity.principal, &principal_buf) });
+            return self.reject(
+                conn,
+                req.id,
+                code,
+                "caller lacks the required grant",
+                .{
+                    .right = @tagName(verb.grant),
+                    .principal = grants.name(conn.identity.principal, &principal_buf),
+                },
+            );
         }
-        if (try schema.validateParams(arena, verb.params, &params)) |f| return self.rejectParams(conn, req.id, f);
+        if (try schema.validateParams(
+            arena,
+            verb.params,
+            &params,
+        )) |f| return self.rejectParams(conn, req.id, f);
         const count = self.counts.get(conn) orelse 0;
         if (count >= self.options.max_inflight)
-            return self.reject(conn, req.id, "unavailable.busy", "too many requests in flight on this connection", .{ .max_inflight = self.options.max_inflight });
+            return self.reject(
+                conn,
+                req.id,
+                "unavailable.busy",
+                "too many requests in flight on this connection",
+                .{ .max_inflight = self.options.max_inflight },
+            );
 
-        const call = try self.gpa.create(Call);
-        errdefer self.gpa.destroy(call);
         const ticket = self.next_ticket;
-        call.* = .{
-            .dispatcher = self,
-            .ticket = ticket,
-            .conn = conn,
-            .verb = verb,
-            .id = req.id,
-            .params = params,
-            .arena_state = arena_state,
-        };
-        // From here the call's arena owns everything parsed above.
-        adopted = true;
-        errdefer call.arena_state.deinit();
-        call.id_json = try encode(call.arena(), req.id);
+        call.dispatcher = self;
+        call.ticket = ticket;
+        call.conn = conn;
+        call.verb = verb;
+        call.id = req.id;
+        call.params = params;
+        call.audit_resource = null;
+        call.id_json = try json.omitNull(arena, req.id);
         try self.calls.ensureUnusedCapacity(self.gpa, 1);
         try self.ids.ensureUnusedCapacity(self.gpa, 1);
         try self.counts.put(self.gpa, conn, count + 1);
         self.calls.putAssumeCapacity(ticket, call);
         self.ids.putAssumeCapacity(.{ .conn = conn, .id = call.id }, ticket);
         self.next_ticket += 1;
+        // From here the call is registered and `end` frees it.
+        adopted = true;
 
-        const outcome = if (grant_verbs.find(verb.name) != null) grant_verbs.call(self, call) else blk: {
-            const h = self.handlers[(@intFromPtr(verb) - @intFromPtr(self.schema.verbs.ptr)) / @sizeOf(schema.Verb)].?;
+        const outcome = if (grant_verbs.find(verb.name) != null)
+            grant_verbs.call(self, call)
+        else if (std.mem.eql(u8, verb.name, listing.name))
+            self.protocolGet(call)
+        else blk: {
+            const h = self.handlers[
+                (@intFromPtr(verb) - @intFromPtr(
+                    self.schema.verbs.ptr,
+                )) / @sizeOf(schema.Verb)
+            ].?;
             break :blk h.vtable.call(h.ptr, call);
         };
         outcome catch |err| {
@@ -473,15 +657,55 @@ pub const Dispatcher = struct {
         };
     }
 
+    /// `protocol.get`: this server's verbs, events and hello capabilities.
+    fn protocolGet(self: *Dispatcher, call: *Call) !void {
+        const a = call.arena();
+        const hello = call.conn.server_hello;
+        const result = try listing.build(a, .{
+            .tool = if (hello) |h| h.identity.name else self.schema.tool,
+            .version = if (hello) |h| h.identity.version else "",
+            .digest = if (hello) |h| h.schema else null,
+            .caps = if (hello) |h| h.caps else &.{},
+        }, try listing.served(
+            a,
+            self.schema,
+        ), self.options.events orelse listing.defaultEvents(self.schema));
+        try call.ok(result);
+    }
+
     fn cancel(self: *Dispatcher, conn: *Connection, id: Id, params: Value) !void {
         if (!conn.hasCap("cancel"))
-            return self.reject(conn, id, "unsupported.capability", "capability 'cancel' was not negotiated", .{ .capability = "cancel" });
+            return self.reject(
+                conn,
+                id,
+                "unsupported.capability",
+                "capability 'cancel' was not negotiated",
+                .{ .capability = "cancel" },
+            );
+
         for (params.object.keys()) |key| if (!std.mem.eql(u8, key, "id"))
             return self.rejectParams(conn, id, .{ .detail = .unknown, .path = key });
-        const raw = params.object.get("id") orelse return self.rejectParams(conn, id, .{ .detail = .missing, .path = "id" });
-        const target = Id.fromValue(raw) orelse return self.rejectParams(conn, id, .{ .detail = .type, .path = "id" });
+        const raw = params.object.get("id") orelse return self.rejectParams(
+            conn,
+            id,
+            .{ .detail = .missing, .path = "id" },
+        );
+
+        const target = Id.fromValue(raw) orelse return self.rejectParams(
+            conn,
+            id,
+            .{ .detail = .type, .path = "id" },
+        );
+
         const ticket = self.ids.get(.{ .conn = conn, .id = target }) orelse
-            return self.reject(conn, id, "not_found.request", "no request with this id is in flight", .{ .id = target });
+            return self.reject(
+                conn,
+                id,
+                "not_found.request",
+                "no request with this id is in flight",
+                .{ .id = target },
+            );
+
         try self.calls.get(ticket).?.fail("cancelled", errors.defaultMessage("cancelled"), null);
         return self.reply(conn, id, "ok", "null");
     }
@@ -493,27 +717,54 @@ pub const Dispatcher = struct {
             .missing => std.fmt.bufPrint(&buf, "missing required param '{s}'", .{name}),
             .unknown => std.fmt.bufPrint(&buf, "unknown param '{s}'", .{name}),
             .type => std.fmt.bufPrint(&buf, "param '{s}' has the wrong type", .{name}),
-            .@"enum" => std.fmt.bufPrint(&buf, "param '{s}' is not one of the allowed values", .{name}),
+            .@"enum" => std.fmt.bufPrint(
+                &buf,
+                "param '{s}' is not one of the allowed values",
+                .{name},
+            ),
             .range => std.fmt.bufPrint(&buf, "param '{s}' is out of range", .{name}),
         } catch unreachable;
         return self.reject(conn, id, f.code(), msg, .{ .param = f.path });
     }
 
-    fn reject(self: *Dispatcher, conn: *Connection, id: ?Id, code: []const u8, msg: []const u8, data: anytype) !void {
+    fn reject(
+        self: *Dispatcher,
+        conn: *Connection,
+        id: ?Id,
+        code: []const u8,
+        msg: []const u8,
+        data: anytype,
+    ) !void {
         const bytes = try encodeError(self.gpa, code, msg, data);
         defer self.gpa.free(bytes);
         return self.reply(conn, id, "error", bytes);
     }
 
-    fn reply(self: *Dispatcher, conn: *Connection, id: ?Id, kind: []const u8, bytes: []const u8) !void {
-        const id_json = try encode(self.gpa, id);
+    fn reply(
+        self: *Dispatcher,
+        conn: *Connection,
+        id: ?Id,
+        kind: []const u8,
+        bytes: []const u8,
+    ) !void {
+        const id_json = try json.omitNull(self.gpa, id);
         defer self.gpa.free(id_json);
         return self.respond(conn, id_json, kind, bytes);
     }
 
     /// Queue `{"id":<id_json>,"<kind>":<bytes>}`.
-    fn respond(self: *Dispatcher, conn: *Connection, id_json: []const u8, kind: []const u8, bytes: []const u8) !void {
-        const line = try std.mem.concat(self.gpa, u8, &.{ "{\"id\":", id_json, ",\"", kind, "\":", bytes, "}" });
+    fn respond(
+        self: *Dispatcher,
+        conn: *Connection,
+        id_json: []const u8,
+        kind: []const u8,
+        bytes: []const u8,
+    ) !void {
+        const line = try std.mem.concat(
+            self.gpa,
+            u8,
+            &.{ "{\"id\":", id_json, ",\"", kind, "\":", bytes, "}" },
+        );
         defer self.gpa.free(line);
         try conn.sendMessage(.{ .ndjson = line });
     }
@@ -530,16 +781,15 @@ pub const Dispatcher = struct {
     }
 };
 
-fn encode(gpa: std.mem.Allocator, value: anytype) error{OutOfMemory}![]u8 {
-    return std.json.Stringify.valueAlloc(gpa, value, .{ .emit_null_optional_fields = false });
-}
-fn encodeError(gpa: std.mem.Allocator, code: []const u8, msg: []const u8, data: anytype) error{OutOfMemory}![]u8 {
-    if (@TypeOf(data) == @TypeOf(null)) return encode(gpa, .{ .code = code, .message = msg });
-    return encode(gpa, .{ .code = code, .message = msg, .data = data });
-}
-
-test {
-    _ = @import("dispatch_tests.zig");
+fn encodeError(
+    gpa: std.mem.Allocator,
+    code: []const u8,
+    msg: []const u8,
+    data: anytype,
+) error{OutOfMemory}![]u8 {
+    if (@TypeOf(data) == @TypeOf(null))
+        return json.omitNull(gpa, .{ .code = code, .message = msg });
+    return json.omitNull(gpa, .{ .code = code, .message = msg, .data = data });
 }
 
 fn denialCode(right: grants.Right) []const u8 {
@@ -553,11 +803,17 @@ fn denialCode(right: grants.Right) []const u8 {
         .admin => "denied.admin",
     };
 }
-fn gate(conn: *const Connection, right: grants.Right) ?[]const u8 {
+
+fn gate(conn: *const Connection, verb: *const schema.Verb) ?[]const u8 {
+    const right = verb.grant;
     if (conn.registry) |r| {
         const now = grants.nowSeconds();
         if (!r.connectionLive(conn.identity, now)) return "denied.revoked";
-        if (r.allows(conn.identity, right, null, now)) return null;
+        const resource: ?grants.Resource = if (verb.resource) |s| blk: {
+            const colon = std.mem.indexOfScalar(u8, s, ':').?;
+            break :blk .{ .kind = s[0..colon], .id = s[colon + 1 ..] };
+        } else null;
+        if (r.allows(conn.identity, right, resource, now)) return null;
     } else if (right == .none or right == .read) return null;
     return denialCode(right);
 }

@@ -14,7 +14,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    inline for (.{ "iface", "proto", "cfg", "cli", "log", "secrets", "xdg", "supervisor" }) |name| {
+    inline for (.{ "iface", "sys", "proto", "cfg", "cli", "log", "secrets", "xdg", "supervisor", "app" }) |name| {
         mod.addImport(name, venom_std.module(name));
     }
 

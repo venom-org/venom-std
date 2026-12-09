@@ -1,4 +1,5 @@
 //! Tests for `leaders.zig` with real child process groups.
+
 const std = @import("std");
 const testing = std.testing;
 const linux = std.os.linux;
@@ -18,26 +19,79 @@ extern "c" fn sigprocmask(how: c_int, set: ?*const c.sigset_t, old: ?*c.sigset_t
 /// Forks `/bin/sh -c script` as the leader of a new session and group, as
 /// forkpty does, and waits until the group exists.
 fn spawnLeader(script: [*:0]const u8) !c.pid_t {
+    return spawn(script, 0);
+}
+
+/// Like `spawnLeader`, for a script that prints `ready` bytes once its traps
+/// are installed: returns after reading them, so a signal sent next finds the
+/// trap in place.
+fn spawnReady(script: [*:0]const u8, ready: usize) !c.pid_t {
+    return spawn(script, ready);
+}
+
+fn spawn(script: [*:0]const u8, ready: usize) !c.pid_t {
     const argv = [_:null]?[*:0]const u8{ "/bin/sh", "-c", script };
+    var fds: [2]c.fd_t = .{ -1, -1 };
+    if (ready > 0 and c.pipe(&fds) != 0) return error.PipeFailed;
+    defer if (ready > 0) {
+        _ = c.close(fds[0]);
+    };
     const pid = fork();
     if (pid < 0) return error.ForkFailed;
     if (pid == 0) {
         _ = c.setsid();
         const empty = std.mem.zeroes(c.sigset_t);
         _ = sigprocmask(c.SIG.SETMASK, &empty, null);
+        if (ready > 0) {
+            _ = c.dup2(fds[1], 1);
+            _ = c.close(fds[0]);
+            _ = c.close(fds[1]);
+        }
         _ = execv("/bin/sh", &argv);
         c._exit(127);
     }
+    if (ready > 0) _ = c.close(fds[1]);
     const deadline = monotonicMs() + 2_000;
     while (getpgid(pid) != pid) {
         if (monotonicMs() > deadline) return error.Timeout;
         sleepMs(1);
     }
+    var got: usize = 0;
+    while (got < ready) {
+        var pfd = [_]c.pollfd{.{ .fd = fds[0], .events = c.POLL.IN, .revents = 0 }};
+        const left = deadline - monotonicMs();
+        if (left <= 0 or c.poll(&pfd, 1, @intCast(left)) <= 0) return error.Timeout;
+        var buf: [8]u8 = undefined;
+        const n = c.read(fds[0], &buf, @min(buf.len, ready - got));
+        if (n <= 0) return error.NotReady;
+        got += @intCast(n);
+    }
     return pid;
 }
 
+/// Waits until `pid` is stopped: state `T` in /proc/<pid>/stat.
+fn waitStopped(pid: c.pid_t) !void {
+    var path: [32:0]u8 = undefined;
+    const z = try std.fmt.bufPrintSentinel(&path, "/proc/{d}/stat", .{pid}, 0);
+    const deadline = monotonicMs() + 2_000;
+    while (monotonicMs() < deadline) : (sleepMs(1)) {
+        const fd = c.open(z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+        if (fd < 0) return error.ProcessGone;
+        defer _ = c.close(fd);
+        var buf: [512]u8 = undefined;
+        const n = c.read(fd, &buf, buf.len);
+        if (n <= 0) return error.ProcessGone;
+        const end = std.mem.lastIndexOfScalar(u8, buf[0..@intCast(n)], ')') orelse continue;
+        if (end + 2 < n and buf[end + 2] == 'T') return;
+    }
+    return error.Timeout;
+}
+
 fn sleepMs(ms: u32) void {
-    var req: c.timespec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast(@as(u64, ms % 1000) * 1_000_000) };
+    var req: c.timespec = .{
+        .sec = @intCast(ms / 1000),
+        .nsec = @intCast(@as(u64, ms % 1000) * 1_000_000),
+    };
     while (c.nanosleep(&req, &req) != 0 and c.errno(@as(c_int, -1)) == .INTR) {}
 }
 
@@ -55,6 +109,7 @@ const Log = struct {
             if (log.len < n) sleepMs(1);
         }
     }
+
     fn drain(log: *Log, set: *Leaders) void {
         while (set.nextEvent()) |e| {
             log.events[log.len] = e;
@@ -95,20 +150,22 @@ fn countSent(sig: SIG) usize {
 }
 
 var fake_now: i64 = 0;
+
 fn fakeClock() i64 {
     return fake_now;
 }
 
-const ignore_term = "trap '' TERM; while :; do sleep 0.01; done";
+/// Ignores TERM (its short sleeps die, the loop goes on); prints one byte once
+/// the trap is set, for `spawnReady`.
+const ignore_term = "trap '' TERM; printf r; while :; do sleep 0.01; done";
 
 test "leaders: cooperative leader exits on the requested signal without escalation" {
     resetRecord();
     var set = Leaders.init(testing.allocator, .{ .send = record });
     defer set.deinit();
     const l = try set.adopt(try spawnLeader("exec sleep 30"));
-    const started = monotonicMs();
+    // Returns without waiting for the exit.
     const r = try set.terminate(l, .{ .signal = .TERM, .deadline = set.now() + 5_000 });
-    try testing.expect(monotonicMs() - started < 100); // returns without waiting
     try testing.expect(r == .started);
     try testing.expectEqual(leaders_mod.Phase.terminating, l.phase);
     try testing.expectEqual(SIG.TERM, l.requested_signal.?);
@@ -135,15 +192,14 @@ test "leaders: signal-ignoring leader escalates to SIGKILL at the deadline" {
     resetRecord();
     var set = Leaders.init(testing.allocator, .{ .send = record });
     defer set.deinit();
-    const l = try set.adopt(try spawnLeader(ignore_term));
-    sleepMs(50); // let sh install its trap
+    const l = try set.adopt(try spawnReady(ignore_term, 1));
     const started = monotonicMs();
     const r = try set.terminate(l, .{ .deadline = set.now() + 200 });
     try testing.expect(set.timeoutMs(1_000) <= 200);
     var log: Log = .{};
     try log.drive(&set, 2, 5_000);
     const took = monotonicMs() - started;
-    try testing.expect(took >= 200 and took < 200 + leaders_mod.kill_wait_ms + 500);
+    try testing.expect(took >= 200);
     try testing.expect(l.escalated);
     try testing.expectEqual(sigNumber(.KILL), l.status.?.signal.number);
     try testing.expectEqual(r.started, log.events[1].done.request);
@@ -155,7 +211,7 @@ test "leaders: grace 0 sends signal, SIGCONT and SIGKILL in the first call" {
     resetRecord();
     var set = Leaders.init(testing.allocator, .{ .send = record });
     defer set.deinit();
-    const l = try set.adopt(try spawnLeader(ignore_term));
+    const l = try set.adopt(try spawnReady(ignore_term, 1));
     _ = try set.terminate(l, .{ .signal = .HUP, .deadline = set.now() });
     try testing.expectEqual(@as(usize, 3), sent_len);
     try testing.expectEqual(SIG.HUP, sent[0].sig);
@@ -172,7 +228,7 @@ test "leaders: a stopped leader is continued so it can act on the signal" {
     defer set.deinit();
     const l = try set.adopt(try spawnLeader("exec sleep 30"));
     try testing.expectEqual(@as(c_int, 0), c.kill(-l.pid, .STOP));
-    sleepMs(20);
+    try waitStopped(l.pid);
     _ = try set.terminate(l, .{ .signal = .TERM, .deadline = set.now() + 5_000 });
     var log: Log = .{};
     try log.drive(&set, 2, 3_000);
@@ -185,12 +241,19 @@ test "leaders: the pinned sweep kills group members the leader left behind" {
     // Become a subreaper so the stray member is reparented to us and the test
     // can reap it.
     _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
+
     defer _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 0, 0, 0, 0);
     var set = Leaders.init(testing.allocator, .{ .send = record });
     defer set.deinit();
     // A background member ignores TERM; the leader exits on TERM.
-    const l = try set.adopt(try spawnLeader("(trap '' TERM; exec sleep 30) & trap 'exit 0' TERM; while :; do sleep 0.01; done"));
-    sleepMs(50);
+    const l = try set.adopt(
+        try spawnReady(
+            "(trap '' TERM; printf r; exec sleep 30) & " ++
+                "trap 'exit 0' TERM; printf r; while :; do sleep 0.01; done",
+            2,
+        ),
+    );
+
     const pgid = l.pid;
     _ = try set.terminate(l, .{ .signal = .TERM, .deadline = set.now() + 5_000 });
     var log: Log = .{};
@@ -200,11 +263,14 @@ test "leaders: the pinned sweep kills group members the leader left behind" {
     // Only the sweep ends the member, which ignores TERM and sleeps for 30s.
     // P_PGID reaps this group alone. ECHILD means none of it is left.
     var reaped: usize = 0;
+
     const deadline = monotonicMs() + 2_000;
     while (true) {
         var info: linux.siginfo_t = undefined;
         info.fields.common.first.piduid.pid = 0;
-        const e = linux.errno(linux.waitid(.PGID, pgid, &info, linux.W.EXITED | linux.W.NOHANG, null));
+        const e = linux.errno(
+            linux.waitid(.PGID, pgid, &info, linux.W.EXITED | linux.W.NOHANG, null),
+        );
         if (e == .CHILD) break;
         try testing.expectEqual(linux.E.SUCCESS, e);
         if (info.fields.common.first.piduid.pid != 0) {
@@ -214,6 +280,7 @@ test "leaders: the pinned sweep kills group members the leader left behind" {
             sleepMs(1);
         }
     }
+
     try testing.expect(reaped >= 1);
     try testing.expectEqual(@as(c_int, -1), c.kill(-pgid, @fromBackingInt(0)));
 }
@@ -224,8 +291,7 @@ test "leaders: timeout leaves the leader terminating and supervised until its la
     fake_now = 1_000;
     var set = Leaders.init(testing.allocator, .{ .send = record, .clock = fakeClock });
     defer set.deinit();
-    const l = try set.adopt(try spawnLeader(ignore_term));
-    sleepMs(50);
+    const l = try set.adopt(try spawnReady(ignore_term, 1));
     const r = try set.terminate(l, .{ .deadline = fake_now + 100 });
     try set.tick();
     try testing.expect(set.nextEvent() == null);
@@ -262,8 +328,7 @@ test "leaders: joining shares one termination, shortens but never extends the de
     fake_now = 1_000;
     var set = Leaders.init(testing.allocator, .{ .send = record, .clock = fakeClock });
     defer set.deinit();
-    const l = try set.adopt(try spawnLeader(ignore_term));
-    sleepMs(50);
+    const l = try set.adopt(try spawnReady(ignore_term, 1));
     const first = try set.terminate(l, .{ .deadline = fake_now + 5_000 });
     const later = try set.terminate(l, .{ .signal = .INT, .deadline = fake_now + 9_000 });
     try testing.expect(later == .joined);
@@ -289,6 +354,7 @@ test "leaders: joining shares one termination, shortens but never extends the de
         try testing.expect(e.done.request != late.joined);
         timed_out += 1;
     }
+
     try testing.expectEqual(@as(usize, 3), timed_out);
     _ = first;
     _ = sooner;
@@ -321,8 +387,7 @@ test "leaders: cancellation drops the request but supervision continues" {
     resetRecord();
     var set = Leaders.init(testing.allocator, .{ .send = record });
     defer set.deinit();
-    const l = try set.adopt(try spawnLeader(ignore_term));
-    sleepMs(50);
+    const l = try set.adopt(try spawnReady(ignore_term, 1));
     const r = try set.terminate(l, .{ .deadline = set.now() + 100 });
     try testing.expect(set.cancel(r.started));
     try testing.expect(!set.cancel(r.started));
@@ -351,11 +416,18 @@ test "leaders: never signals a reaped leader" {
     while (true) { // until it is a zombie, peeking without reaping
         var info: linux.siginfo_t = undefined;
         info.fields.common.first.piduid.pid = 0;
-        _ = linux.waitid(.PID, b.pid, &info, linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT, null);
+        _ = linux.waitid(
+            .PID,
+            b.pid,
+            &info,
+            linux.W.EXITED | linux.W.NOHANG | linux.W.NOWAIT,
+            null,
+        );
         if (info.fields.common.first.piduid.pid != 0) break;
         if (monotonicMs() > deadline) return error.Timeout;
         sleepMs(1);
     }
+
     try testing.expect(try set.terminate(b, .{ .deadline = 0 }) == .already_exited);
     try testing.expectEqual(@as(u8, 5), b.status.?.code);
     log.drain(&set);

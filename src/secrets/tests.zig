@@ -1,6 +1,7 @@
 const std = @import("std");
 const proto = @import("proto");
 const cli = @import("cli");
+const cfg = @import("cfg");
 const secrets = @import("root.zig");
 const a = std.testing.allocator;
 const io = std.testing.io;
@@ -56,11 +57,21 @@ test "secrets: names, sizes and limits are validated" {
     defer tmp.cleanup();
     var s = try secrets.Store.open(a, io, tmp.dir, .{});
     defer s.deinit();
-    for ([_][]const u8{ "", ".hidden", "-x", "a/b", "a b", "../x", "é", &@as([65]u8, @splat('x')) }) |bad| {
+    for ([_][]const u8{
+        "",                        ".hidden", "-x", "a/b", "a b", "../x",
+        "é",
+        &@as([65]u8, @splat('x')),
+    }) |bad| {
         try t.expect(!secrets.validName(bad));
         try t.expectError(error.InvalidName, s.set(bad, "v"));
     }
-    for ([_][]const u8{ "a", "A1", "anthropic", "api.key_2-b", &@as([64]u8, @splat('x')) }) |good| try t.expect(secrets.validName(good));
+    for ([_][]const u8{
+        "a",
+        "A1",
+        "anthropic",
+        "api.key_2-b",
+        &@as([64]u8, @splat('x')),
+    }) |good| try t.expect(secrets.validName(good));
     const big = try a.alloc(u8, secrets.max_value + 1);
     defer a.free(big);
     @memset(big, 'x');
@@ -96,11 +107,17 @@ test "secrets: tamper detection on every byte, truncation and the wrong key" {
         copy[i] ^= 0x01;
         defer copy[i] ^= 0x01;
         const err = secrets.unseal(a, &key, copy);
-        if (i < secrets.magic.len) try t.expectError(error.InvalidStore, err) else try t.expectError(error.AuthenticationFailed, err);
+        if (i < secrets.magic.len)
+            try t.expectError(error.InvalidStore, err)
+        else
+            try t.expectError(error.AuthenticationFailed, err);
     }
     for (0..copy.len) |n| {
         const err = secrets.unseal(a, &key, copy[0..n]);
-        if (err) |_| return error.TestUnexpectedResult else |e| try t.expect(e == error.InvalidStore or e == error.AuthenticationFailed);
+        if (err) |_|
+            return error.TestUnexpectedResult
+        else |e|
+            try t.expect(e == error.InvalidStore or e == error.AuthenticationFailed);
     }
     var other: secrets.Key = .{ .bytes = @splat(2) };
     defer other.wipe();
@@ -117,7 +134,12 @@ test "secrets: a modified or foreign store file fails to open" {
         defer s.deinit();
         _ = try s.set("token", "secret-value");
         // A second store with its own keyfile, in the same directory.
-        var foreign = try secrets.Store.open(a, io, tmp.dir, .{ .store = "other.bin", .keyfile = "other.key" });
+        var foreign = try secrets.Store.open(
+            a,
+            io,
+            tmp.dir,
+            .{ .store = "other.bin", .keyfile = "other.key" },
+        );
         defer foreign.deinit();
         _ = try foreign.set("token", "attacker-value");
     }
@@ -162,9 +184,15 @@ test "secrets: keyfile is 0600 and an insecure or malformed one is refused" {
     try file.setPermissions(io, .fromMode(0o644));
     file.close(io);
     try t.expectError(error.InsecureKeyfile, secrets.Key.loadOrCreate(io, tmp.dir, "k"));
-    try t.expectError(error.InsecureKeyfile, secrets.Store.open(a, io, tmp.dir, .{ .keyfile = "k" }));
+    try t.expectError(
+        error.InsecureKeyfile,
+        secrets.Store.open(a, io, tmp.dir, .{ .keyfile = "k" }),
+    );
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "short", .data = "abc", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.writeFile(
+        io,
+        .{ .sub_path = "short", .data = "abc", .flags = .{ .permissions = .fromMode(0o600) } },
+    );
     try t.expectError(error.InvalidKeyfile, secrets.Key.loadOrCreate(io, tmp.dir, "short"));
     try tmp.dir.createDir(io, "dir", .fromMode(0o700));
     try t.expect(std.meta.isError(secrets.Key.loadOrCreate(io, tmp.dir, "dir")));
@@ -194,20 +222,60 @@ test "secrets: resolve a secret:<name> reference" {
 
 const model = blk: {
     @setEvalBranchQuota(100_000);
-    break :blk cli.manifest.normalize(.{ .format = 1, .tool = "venom-test", .summary = "Secrets verbs", .verbs = secrets.manifest });
+    break :blk cli.manifest.normalize(
+        .{
+            .format = 1,
+            .tool = "venom-test",
+            .summary = "Secrets verbs",
+            .verbs = secrets.manifest,
+        },
+    );
 };
-
-fn send(d: *proto.Dispatcher, conn: *proto.Connection, line: []const u8) !proto.Response {
-    conn.output.clearRetainingCapacity();
-    try d.message(conn, .{ .ndjson = line });
-    const out = std.mem.trimEnd(u8, conn.output.items, "\n");
-    try t.expect(std.mem.indexOfScalar(u8, out, '\n') == null);
-    return proto.Response.parse(a, out);
-}
 
 fn expectCode(r: proto.Response, code: []const u8) !void {
     try t.expect(r.body == .@"error");
     try t.expectEqualStrings(code, r.body.@"error".code);
+}
+
+// A config whose secret field the real store backs.
+const ConfigStore = cfg.Store(
+    struct { token: []const u8 = "" },
+    &.{.{ .key = "token", .secret = true }},
+);
+
+test "the real secrets store backs secret fields; files hold only secret:<name> references" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const config_path = try std.fmt.allocPrint(a, "{s}/config.json", .{dir});
+    defer a.free(config_path);
+    var vault = try secrets.Store.open(a, io, tmp.dir, .{});
+    defer vault.deinit();
+    var store = try ConfigStore.init(
+        a,
+        .{ .io = io, .path = config_path, .secrets = cfg.SecretStore.init(&vault) },
+    );
+    defer store.deinit();
+
+    // Plaintext goes to the encrypted store; config keeps a reference.
+    _ = try store.set("token", "\"sk-ant-plaintext\"");
+    _ = try store.reload();
+    const generated = store.current().token;
+    try t.expect(std.mem.startsWith(u8, generated, "secret:cfg-"));
+    try t.expectEqualStrings("sk-ant-plaintext", try vault.resolve(generated));
+    const file = try tmp.dir.readFileAlloc(io, "config.json", a, .limited(4096));
+    defer a.free(file);
+    try t.expect(std.mem.indexOf(u8, file, "sk-ant-plaintext") == null);
+
+    // A secret stored by name (`secrets.set`) is referenced the same way,
+    // dotted names included; the reference is kept as-is, not re-stored.
+    _ = try vault.set("anthropic.prod", "sk-named");
+    const before = vault.list().len;
+    _ = try store.set("token", "\"secret:anthropic.prod\"");
+    _ = try store.reload();
+    try t.expectEqual(before, vault.list().len);
+    try t.expectEqualStrings("sk-named", try vault.resolve(store.current().token));
 }
 
 test "secrets: verbs require admin and drive the store" {
@@ -220,14 +288,8 @@ test "secrets: verbs require admin and drive the store" {
     const b = handlers.bindings();
     var d = try proto.Dispatcher.init(a, &model, &b, .{}, null);
     defer d.deinit();
-    var fds: [2]std.c.fd_t = undefined;
-    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &fds));
-    defer _ = std.c.close(fds[1]);
-    var conn = proto.Connection.init(a, fds[0]);
-    defer conn.deinit();
-    conn.protocol = .ndjson;
-    conn.ready = true;
-    conn.version = 1;
+    var peer = try proto.testing.Peer.init(a, .{});
+    defer peer.deinit();
 
     // Without a registry callers are read-only: every secrets verb is denied
     // before its handler runs.
@@ -237,45 +299,64 @@ test "secrets: verbs require admin and drive the store" {
         "{\"id\":1,\"verb\":\"secrets.list\"}",
         "{\"id\":1,\"verb\":\"secrets.rm\",\"params\":{\"name\":\"k\"}}",
     }) |line| {
-        var r = try send(&d, &conn, line);
-        defer r.deinit();
+        const r = try peer.one(&d, line);
         try expectCode(r, "denied.admin");
     }
     try t.expectEqual(@as(usize, 0), s.list().len);
 
     var registry = try proto.grants.Registry.init(a, "venom-test", .{});
     defer registry.deinit();
-    conn.registry = &registry;
+    peer.conn.registry = &registry;
     {
-        var r = try send(&d, &conn, "{\"id\":2,\"verb\":\"secrets.list\"}");
-        defer r.deinit();
+        const r = try peer.one(&d, "{\"id\":2,\"verb\":\"secrets.list\"}");
         try expectCode(r, "denied.admin"); // unknown principal: read only
     }
-    conn.identity.principal = proto.grants.owner;
+    peer.conn.identity.principal = proto.grants.owner;
 
     const cases = [_][2][]const u8{
-        .{ "{\"id\":3,\"verb\":\"secrets.set\",\"params\":{\"name\":\"anthropic\",\"value\":\"sk-1\"}}", "{\"name\":\"anthropic\",\"created\":true}" },
-        .{ "{\"id\":4,\"verb\":\"secrets.set\",\"params\":{\"name\":\"anthropic\",\"value\":\"sk-2\"}}", "{\"name\":\"anthropic\",\"created\":false}" },
-        .{ "{\"id\":5,\"verb\":\"secrets.get\",\"params\":{\"name\":\"anthropic\"}}", "{\"name\":\"anthropic\",\"value\":\"sk-2\"}" },
+        .{
+            "{\"id\":3,\"verb\":\"secrets.set\",\"params\":{\"name\":\"anthropic\"," ++
+                "\"value\":\"sk-1\"}}",
+            "{\"name\":\"anthropic\",\"created\":true}",
+        },
+        .{
+            "{\"id\":4,\"verb\":\"secrets.set\",\"params\":{\"name\":\"anthropic\"," ++
+                "\"value\":\"sk-2\"}}",
+            "{\"name\":\"anthropic\",\"created\":false}",
+        },
+        .{
+            "{\"id\":5,\"verb\":\"secrets.get\",\"params\":{\"name\":\"anthropic\"}}",
+            "{\"name\":\"anthropic\",\"value\":\"sk-2\"}",
+        },
         .{ "{\"id\":6,\"verb\":\"secrets.list\"}", "{\"names\":[\"anthropic\"]}" },
-        .{ "{\"id\":7,\"verb\":\"secrets.rm\",\"params\":{\"name\":\"anthropic\"}}", "{\"name\":\"anthropic\",\"removed\":true}" },
-        .{ "{\"id\":8,\"verb\":\"secrets.rm\",\"params\":{\"name\":\"anthropic\"}}", "{\"name\":\"anthropic\",\"removed\":false}" },
+        .{
+            "{\"id\":7,\"verb\":\"secrets.rm\",\"params\":{\"name\":\"anthropic\"}}",
+            "{\"name\":\"anthropic\",\"removed\":true}",
+        },
+        .{
+            "{\"id\":8,\"verb\":\"secrets.rm\",\"params\":{\"name\":\"anthropic\"}}",
+            "{\"name\":\"anthropic\",\"removed\":false}",
+        },
     };
     for (cases) |case| {
-        var r = try send(&d, &conn, case[0]);
-        defer r.deinit();
+        const r = try peer.one(&d, case[0]);
         try t.expect(r.body == .ok);
         const got = try std.json.Stringify.valueAlloc(a, r.body.ok, .{});
         defer a.free(got);
         try t.expectEqualStrings(case[1], got);
     }
     const errors = [_][2][]const u8{
-        .{ "{\"id\":9,\"verb\":\"secrets.get\",\"params\":{\"name\":\"anthropic\"}}", "not_found.secret" },
-        .{ "{\"id\":10,\"verb\":\"secrets.set\",\"params\":{\"name\":\"../x\",\"value\":\"v\"}}", "invalid_params.secret_name" },
+        .{
+            "{\"id\":9,\"verb\":\"secrets.get\",\"params\":{\"name\":\"anthropic\"}}",
+            "not_found.secret",
+        },
+        .{
+            "{\"id\":10,\"verb\":\"secrets.set\",\"params\":{\"name\":\"../x\",\"value\":\"v\"}}",
+            "invalid_params.secret_name",
+        },
     };
     for (errors) |case| {
-        var r = try send(&d, &conn, case[0]);
-        defer r.deinit();
+        const r = try peer.one(&d, case[0]);
         try expectCode(r, case[1]);
     }
 }

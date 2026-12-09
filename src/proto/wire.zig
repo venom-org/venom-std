@@ -6,6 +6,7 @@ pub const hard_max_frame = 16 * 1024 * 1024;
 pub const Protocol = enum { sniff, ndjson, binary };
 pub const Frame = struct { kind: u16, stream: u32 = 0, payload: []const u8 };
 pub const Message = union(enum) { ndjson: []const u8, frame: Frame };
+
 pub const Kind = struct {
     pub const hello = 1;
     pub const hello_ok = 2;
@@ -38,10 +39,13 @@ pub const Connection = struct {
     registry: ?*@import("grants.zig").Registry = null,
     identity: @import("grants.zig").Identity = .{},
     audit: ?*@import("audit.zig").Log = null,
+    /// The accepting server's hello options, for `protocol.get`.
+    server_hello: ?*const @import("hello.zig").Options = null,
 
     pub fn init(gpa: std.mem.Allocator, fd: os.c.fd_t) Connection {
         return .{ .gpa = gpa, .fd = fd, .deadline_ms = os.nowMs() + 10_000 };
     }
+
     pub fn deinit(self: *Connection) void {
         os.close(self.fd);
         // Requests and responses may carry credentials, so buffers are zeroed.
@@ -53,12 +57,22 @@ pub const Connection = struct {
         if (self.hello) |h| h.deinit();
         self.* = undefined;
     }
+
+    /// Stop reading. The server drops the connection once its output drains,
+    /// or ten seconds from now at the latest.
+    pub fn beginClose(self: *Connection) void {
+        self.closing = true;
+        self.deadline_ms = os.nowMs() + 10_000;
+    }
+
     pub fn hasCap(self: *const Connection, name: []const u8) bool {
         for (self.caps.items) |cap| if (std.mem.eql(u8, cap, name)) return true;
         return false;
     }
+
     pub fn queue(self: *Connection, bytes: []const u8) !void {
-        if (self.output.items.len - self.sent + bytes.len > self.output_limit) return error.SlowReader;
+        if (self.output.items.len - self.sent + bytes.len > self.output_limit)
+            return error.SlowReader;
         if (self.sent > 0) {
             const left = self.output.items.len - self.sent;
             std.mem.copyForwards(u8, self.output.items[0..left], self.output.items[self.sent..]);
@@ -67,13 +81,18 @@ pub const Connection = struct {
         }
         try self.output.appendSlice(self.gpa, bytes);
     }
+
     pub fn sendMessage(self: *Connection, message: Message) !void {
         switch (message) {
             .ndjson => |line| {
                 if (line.len + 1 > self.max_frame) return error.TooLarge;
                 if (std.mem.indexOfScalar(u8, line, '\n') != null) return error.InvalidMessage;
-                if (self.protocol == .binary) return self.sendMessage(.{ .frame = .{ .kind = Kind.control, .payload = line } });
-                if (self.output.items.len - self.sent + line.len + 1 > self.output_limit) return error.SlowReader;
+                if (self.protocol == .binary)
+                    return self.sendMessage(
+                        .{ .frame = .{ .kind = Kind.control, .payload = line } },
+                    );
+                if (self.output.items.len - self.sent + line.len + 1 > self.output_limit)
+                    return error.SlowReader;
                 try self.output.ensureUnusedCapacity(self.gpa, line.len + 1);
                 try self.queue(line);
                 try self.queue("\n");
@@ -85,13 +104,15 @@ pub const Connection = struct {
                 std.mem.writeInt(u16, header[0..2], f.kind, .big);
                 std.mem.writeInt(u32, header[2..6], f.stream, .big);
                 std.mem.writeInt(u32, header[6..10], @intCast(f.payload.len), .big);
-                if (self.output.items.len - self.sent + 10 + f.payload.len > self.output_limit) return error.SlowReader;
+                if (self.output.items.len - self.sent + 10 + f.payload.len > self.output_limit)
+                    return error.SlowReader;
                 try self.output.ensureUnusedCapacity(self.gpa, 10 + f.payload.len);
                 try self.queue(&header);
                 try self.queue(f.payload);
             },
         }
     }
+
     pub fn flush(self: *Connection) !void {
         // One syscall per tick bounds the work done for a writable peer.
         if (self.sent < self.output.items.len) {
@@ -105,6 +126,7 @@ pub const Connection = struct {
             self.sent = 0;
         }
     }
+
     pub fn read(self: *Connection) !bool {
         self.consume();
         var buf: [8192]u8 = undefined;
@@ -115,6 +137,7 @@ pub const Connection = struct {
         try self.input.appendSlice(self.gpa, buf[0..n]);
         return true;
     }
+
     pub fn consume(self: *Connection) void {
         if (self.consumed == 0) return;
         const left = self.input.items.len - self.consumed;
@@ -124,6 +147,7 @@ pub const Connection = struct {
         self.input.items.len = left;
         self.consumed = 0;
     }
+
     pub fn next(self: *Connection) !?Message {
         self.consume();
         const bytes = self.input.items;
@@ -140,6 +164,7 @@ pub const Connection = struct {
             self.deadline_ms = os.nowMs() + 10_000;
             return self.next();
         }
+
         switch (self.protocol) {
             .ndjson => {
                 const end = std.mem.indexOfScalar(u8, bytes, '\n') orelse {
@@ -166,3 +191,38 @@ pub const Connection = struct {
         }
     }
 };
+
+test "next: a message may fill max_frame, newline included, and no more" {
+    const a = std.testing.allocator;
+    const max = 4096;
+    const Want = enum { wait, message, too_large };
+    const cases = [_]struct { protocol: Protocol, len: usize, newline: bool, want: Want }{
+        .{ .protocol = .ndjson, .len = max - 2, .newline = false, .want = .wait },
+        .{ .protocol = .ndjson, .len = max - 1, .newline = false, .want = .wait },
+        // A full frame's worth with no newline can never become a message.
+        .{ .protocol = .ndjson, .len = max, .newline = false, .want = .too_large },
+        .{ .protocol = .ndjson, .len = max - 1, .newline = true, .want = .message },
+        .{ .protocol = .ndjson, .len = max, .newline = true, .want = .too_large },
+        .{ .protocol = .binary, .len = max, .newline = false, .want = .message },
+        .{ .protocol = .binary, .len = max + 1, .newline = false, .want = .too_large },
+    };
+    for (cases) |case| {
+        var conn = Connection.init(a, -1);
+        defer conn.deinit();
+        conn.protocol = case.protocol;
+        conn.max_frame = max;
+        if (case.protocol == .binary) {
+            var header: [10]u8 = .{ 0, Kind.control, 0, 0, 0, 0, 0, 0, 0, 0 };
+            std.mem.writeInt(u32, header[6..10], @intCast(case.len), .big);
+            try conn.input.appendSlice(a, &header);
+        }
+        try conn.input.appendNTimes(a, '{', case.len);
+        if (case.newline) try conn.input.append(a, '\n');
+        const got = conn.next();
+        switch (case.want) {
+            .wait => try std.testing.expectEqual(null, try got),
+            .message => try std.testing.expect(try got != null),
+            .too_large => try std.testing.expectError(error.TooLarge, got),
+        }
+    }
+}

@@ -10,7 +10,8 @@
 //! defer leaders.deinit();
 //! const leader = try leaders.adopt(pty.pid);
 //! // In a request handler:
-//! switch (try leaders.terminate(leader, .{ .signal = .TERM, .deadline = leaders.now() + grace_ms })) {
+//! const deadline = leaders.now() + grace_ms;
+//! switch (try leaders.terminate(leader, .{ .signal = .TERM, .deadline = deadline })) {
 //!     .already_exited => {}, // nothing was sent
 //!     .started => |id| {}, // emit pane.terminating; remember id
 //!     .joined => |id| {}, // remember id
@@ -56,13 +57,15 @@
 //! A daemon that is a subreaper collects those with `Supervisor`'s
 //! `reap_orphans`, which leaves adopted leaders alone. Never wait on an adopted
 //! leader elsewhere.
+
 const std = @import("std");
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const c = std.c;
 
 comptime {
-    if (builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) @compileError("supervisor.Leaders needs Linux or macOS (waitid WNOWAIT)");
+    if (builtin.os.tag != .linux and !builtin.os.tag.isDarwin())
+        @compileError("supervisor.Leaders needs Linux or macOS (waitid WNOWAIT)");
 }
 
 pub const SIG = std.posix.SIG;
@@ -244,6 +247,7 @@ pub const Leaders = struct {
             self.finish(l);
             return .already_exited;
         }
+
         const id: RequestId = @fromBackingInt(@intCast(self.next_id));
         self.next_id += 1;
         var request: Request = .{ .id = id, .leader = l };
@@ -267,6 +271,7 @@ pub const Leaders = struct {
             },
             .exited => unreachable,
         };
+
         self.requests.appendAssumeCapacity(request);
         if (!l.escalated and l.deadline <= t) self.escalate(l, t);
         return result;
@@ -302,7 +307,9 @@ pub const Leaders = struct {
             const r = self.requests.items[i];
             if (r.kill_deadline) |d| if (t >= d) {
                 _ = self.requests.orderedRemove(i);
-                self.push(.{ .done = .{ .request = r.id, .leader = r.leader, .outcome = .timeout } });
+                self.push(
+                    .{ .done = .{ .request = r.id, .leader = r.leader, .outcome = .timeout } },
+                );
                 continue;
             };
             i += 1;
@@ -441,12 +448,18 @@ const sys = if (builtin.os.tag == .linux) struct {
     fn wait(pid: c.pid_t, pidfd: c.fd_t, peek: bool) Wait {
         var info: linux.siginfo_t = undefined;
         info.fields.common.first.piduid.pid = 0;
-        const flags: u32 = linux.W.EXITED | linux.W.NOHANG | (if (peek) @as(u32, linux.W.NOWAIT) else 0);
+        const flags: u32 = linux.W.EXITED | linux.W.NOHANG | (if (peek) @as(
+            u32,
+            linux.W.NOWAIT,
+        ) else 0);
         var e: linux.E = .INVAL;
         if (pidfd >= 0) e = waitid(.PIDFD, pidfd, &info, flags);
         if (e == .INVAL) e = waitid(.PID, pid, &info, flags);
         return switch (e) {
-            .SUCCESS => if (info.fields.common.first.piduid.pid == 0) .running else .{ .exited = statusOf(info.code, info.fields.common.second.sigchld.status) },
+            .SUCCESS => if (info.fields.common.first.piduid.pid == 0)
+                .running
+            else
+                .{ .exited = statusOf(info.code, info.fields.common.second.sigchld.status) },
             .CHILD => .not_child,
             else => .failed,
         };
@@ -474,7 +487,10 @@ const sys = if (builtin.os.tag == .linux) struct {
         const flags = WEXITED | c.W.NOHANG | (if (peek) WNOWAIT else 0);
         while (true) {
             if (waitid(P_PID, @intCast(pid), &info, flags) == 0) {
-                return if (info.pid == 0) .running else .{ .exited = statusOf(info.code, info.status) };
+                return if (info.pid == 0)
+                    .running
+                else
+                    .{ .exited = statusOf(info.code, info.status) };
             }
             switch (c.errno(@as(c_int, -1))) {
                 .INTR => continue,
@@ -506,8 +522,4 @@ fn sendKill(pid: c.pid_t, sig: SIG) c_int {
 
 extern "c" fn getpgrp() c.pid_t;
 
-pub fn monotonicMs() i64 {
-    var ts: c.timespec = undefined;
-    if (c.clock_gettime(c.CLOCK.MONOTONIC, &ts) != 0) return 0;
-    return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
-}
+pub const monotonicMs = @import("sys").clock.monotonicMs;

@@ -46,7 +46,7 @@ with tempfile.TemporaryDirectory(prefix="vc-user-", dir=suite.short_tempdir()) a
     mode = stat.S_IMODE(runtime.stat().st_mode)
     assert runtime.is_dir() and mode == 0o700, f"XDG_RUNTIME_DIR mode {mode:o}, want 700"
     # Runtime sockets must fit sun_path (108 bytes on Linux).
-    longest = runtime / "venom" / f"{profile['tool']}.sock"
+    longest = runtime / profile['tool'] / f"{profile['tool']}.sock"
     assert len(str(longest).encode()) < 100, f"runtime socket path too long: {longest}"
     print("ok XDG_RUNTIME_DIR is 0700 with a short path")
 

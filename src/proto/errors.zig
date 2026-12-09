@@ -1,4 +1,5 @@
 //! Error codes, classes and their stable CLI exit codes.
+
 const std = @import("std");
 
 /// Error classes. The integer value is the CLI exit code and is
@@ -51,7 +52,9 @@ pub fn knownCode(code: []const u8) bool {
 /// `[a-z][a-z0-9_]*`
 pub fn validName(name: []const u8) bool {
     if (name.len == 0 or !std.ascii.isLower(name[0])) return false;
-    for (name[1..]) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_')) return false;
+    for (name[1..]) |ch| if (!(std.ascii.isLower(
+        ch,
+    ) or std.ascii.isDigit(ch) or ch == '_')) return false;
     return true;
 }
 
@@ -59,7 +62,10 @@ pub fn validName(name: []const u8) bool {
 pub fn defaultMessage(code: []const u8) []const u8 {
     const table = .{
         .{ "protocol.parse", "line is not a JSON object" },
-        .{ "protocol.invalid_request", "request needs an integer or short string 'id' and a string 'verb'" },
+        .{
+            "protocol.invalid_request",
+            "request needs an integer or short string 'id' and a string 'verb'",
+        },
         .{ "protocol.duplicate_id", "a request with this id is already in flight" },
         .{ "protocol.too_large", "message exceeds max_frame" },
         .{ "protocol.bad_preamble", "first byte must be '{' (NDJSON) or 0xF5 (binary)" },
@@ -72,6 +78,8 @@ pub fn defaultMessage(code: []const u8) []const u8 {
         .{ "unsupported.capability", "capability not negotiated" },
         .{ "cancelled", "cancelled by client" },
         .{ "internal.result", "handler result does not match the verb schema" },
+        .{ "unsupported.result_size", "the reply is larger than the connection's max_frame" },
+        .{ "unsupported.event_size", "event exceeds max_frame" },
     };
     inline for (table) |entry| if (std.mem.eql(u8, entry[0], code)) return entry[1];
     return code;

@@ -1,6 +1,7 @@
 //! Handlers for the `secrets.set|get|list|rm` verbs in `verbs.zon`. Every
 //! verb requires the `admin` grant, which the Dispatcher checks before a
 //! handler runs.
+
 const std = @import("std");
 const proto = @import("proto");
 const Store = @import("store.zig").Store;
@@ -10,10 +11,15 @@ pub const SetParams = struct { name: []const u8, value: []const u8 };
 
 const Set = struct {
     store: *Store,
+
     pub fn call(self: *Set, c: *proto.Call, p: SetParams) anyerror!void {
         const created = self.store.set(p.name, p.value) catch |err| return switch (err) {
             error.InvalidName => badName(c),
-            error.ValueTooLarge => c.fail("invalid_params.secret_too_large", "secret value exceeds 64 KiB", .{ .param = "value" }),
+            error.ValueTooLarge => c.fail(
+                "invalid_params.secret_too_large",
+                "secret value exceeds 64 KiB",
+                .{ .param = "value" },
+            ),
             error.TooManySecrets => c.fail("conflict.secrets_full", "secret store is full", null),
             else => err,
         };
@@ -23,6 +29,7 @@ const Set = struct {
 
 const Get = struct {
     store: *Store,
+
     pub fn call(self: *Get, c: *proto.Call, p: NameParams) anyerror!void {
         const value = self.store.get(p.name) orelse return notFound(c);
         return c.ok(.{ .name = p.name, .value = value });
@@ -31,6 +38,7 @@ const Get = struct {
 
 const List = struct {
     store: *Store,
+
     pub fn call(self: *List, c: *proto.Call) anyerror!void {
         const entries = self.store.list();
         const names = try c.arena().alloc([]const u8, entries.len);
@@ -41,6 +49,7 @@ const List = struct {
 
 const Rm = struct {
     store: *Store,
+
     pub fn call(self: *Rm, c: *proto.Call, p: NameParams) anyerror!void {
         return c.ok(.{ .name = p.name, .removed = try self.store.remove(p.name) });
     }
@@ -63,7 +72,12 @@ pub const Handlers = struct {
     rm: Rm,
 
     pub fn init(store: *Store) Handlers {
-        return .{ .set = .{ .store = store }, .get = .{ .store = store }, .list = .{ .store = store }, .rm = .{ .store = store } };
+        return .{
+            .set = .{ .store = store },
+            .get = .{ .store = store },
+            .list = .{ .store = store },
+            .rm = .{ .store = store },
+        };
     }
 
     pub fn bindings(self: *Handlers) [4]proto.Binding {
