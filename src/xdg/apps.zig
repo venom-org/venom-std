@@ -33,7 +33,8 @@ pub const Limits = struct {
     max_files: usize = 8192,
     /// Directories entered over the whole scan, the roots included.
     max_dirs: usize = 1024,
-    /// Subdirectory levels under a root.
+    /// Subdirectory levels under a root. A deeper subtree is skipped (counted
+    /// in `Listing.skipped`) and the rest of the scan goes on.
     max_depth: usize = 8,
     /// Largest desktop file read; a bigger one is skipped.
     max_file_bytes: usize = 256 << 10,
@@ -211,7 +212,11 @@ const Scanner = struct {
         prefix_len: usize,
     ) std.mem.Allocator.Error!void {
         const limits = self.options.limits;
-        if (depth >= limits.max_depth or self.dirs_seen >= limits.max_dirs) {
+        if (depth >= limits.max_depth) {
+            self.skipped += 1;
+            return;
+        }
+        if (self.dirs_seen >= limits.max_dirs) {
             self.truncated = true;
             return;
         }
@@ -355,7 +360,10 @@ fn programOf(a: std.mem.Allocator, e: entry.DesktopEntry) std.mem.Allocator.Erro
 
 /// The entry that starts the program `name` (a process name or path; only its
 /// basename counts): an entry whose `TryExec` basename equals it, else one
-/// whose `Exec` program does. The first in listing order wins.
+/// whose `Exec` program does. The first in listing order wins. The `Exec`
+/// pass ignores entries that run through a shell or launcher (`env`, `sh`,
+/// `bash`, `flatpak`, ...): their program says nothing about what runs, and
+/// they would match every idle shell. `TryExec` is not subject to this.
 pub fn match(listing: Listing, name: []const u8) ?*const App {
     const wanted = std.fs.path.basename(name);
     if (wanted.len == 0) return null;
@@ -365,9 +373,19 @@ pub fn match(listing: Listing, name: []const u8) ?*const App {
     }
     for (listing.apps) |*a| {
         const p = a.program orelse continue;
+        if (isWrapper(p)) continue;
         if (std.mem.eql(u8, p, wanted)) return a;
     }
     return null;
+}
+
+const wrappers = [_][]const u8{
+    "env", "sh", "bash", "zsh", "fish", "dash", "ksh", "flatpak", "snap",
+};
+
+fn isWrapper(program: []const u8) bool {
+    for (wrappers) |w| if (std.mem.eql(u8, program, w)) return true;
+    return false;
 }
 
 // --- tests ---
@@ -589,7 +607,9 @@ test "apps: limits on files, depth and directories" {
     var shallow = try scan(t.allocator, t.io, &f.dirs(), .{ .limits = .{ .max_depth = 2 } });
     defer shallow.deinit();
     try t.expect(shallow.find("l1-l2-l3-deep.desktop") == null);
-    try t.expect(shallow.truncated);
+    try t.expect(!shallow.truncated);
+    try t.expect(shallow.skipped >= 1);
+    try t.expect(shallow.find("a.desktop") != null);
 
     var deep = try scan(t.allocator, t.io, &f.dirs(), .{});
     defer deep.deinit();
@@ -652,4 +672,29 @@ test "apps: names keep control characters for the consumer to strip" {
     defer l.deinit();
     try t.expectEqual(@as(usize, 1), l.apps.len);
     try t.expectEqualStrings("a\x1b[2Jb", l.apps[0].name());
+}
+
+test "apps: a too-deep user subtree does not stop the system directory" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try write(f.tmp.dir, "user/1/2/3/4/5/6/7/8/9/deep.desktop", app("deep", ""));
+    try write(f.tmp.dir, "system/sys.desktop", app("sys", ""));
+    var l = try scan(t.allocator, t.io, &f.dirs(), .{});
+    defer l.deinit();
+    try t.expect(l.find("sys.desktop") != null);
+    try t.expect(l.find("1-2-3-4-5-6-7-8-9-deep.desktop") == null);
+    try t.expect(!l.truncated);
+}
+
+test "apps: match ignores shell and launcher wrappers in Exec" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try write(f.tmp.dir, "system/job.desktop", "[Desktop Entry]\nType=Application\nName=Job\nExec=bash -c \"make; read\"\n");
+    try write(f.tmp.dir, "system/fp.desktop", "[Desktop Entry]\nType=Application\nName=Fp\nExec=flatpak run org.x.Y\n");
+    try write(f.tmp.dir, "system/shell.desktop", "[Desktop Entry]\nType=Application\nName=Sh\nExec=x\nTryExec=bash\n");
+    var l = try scan(t.allocator, t.io, &f.dirs(), .{});
+    defer l.deinit();
+    try t.expectEqualStrings("shell.desktop", match(l, "bash").?.id);
+    try t.expect(match(l, "flatpak") == null);
+    try t.expect(match(l, "sh") == null);
 }
