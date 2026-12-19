@@ -55,13 +55,15 @@ pub const Snapshot = struct {
 /// Product-owned extra visibility. The Log asks it only for a resource the
 /// grant check refused: it can show more events to a principal, never fewer,
 /// and it is not asked about `principal:` resources or about the read right
-/// on events as a whole.
+/// on events as a whole. It receives the caller's whole identity, floor
+/// included, so it can refuse a connection a floor confines. It runs
+/// synchronously on delivery: keep it cheap and do not block.
 pub const Visibility = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
 
     pub const VTable = struct {
-        visible: *const fn (*anyopaque, g.Id, []const u8) bool,
+        visible: *const fn (*anyopaque, g.Identity, []const u8) bool,
     };
 
     pub fn init(impl: anytype) Visibility {
@@ -70,8 +72,8 @@ pub const Visibility = struct {
         return .{ .ptr = impl, .vtable = &struct {
             const vt: VTable = .{ .visible = visible };
 
-            fn visible(ptr: *anyopaque, principal: g.Id, resource: []const u8) bool {
-                return iface.cast(T, ptr).visible(principal, resource);
+            fn visible(ptr: *anyopaque, who: g.Identity, resource: []const u8) bool {
+                return iface.cast(T, ptr).visible(who, resource);
             }
         }.vt };
     }
@@ -607,7 +609,7 @@ fn allowed(self: *const Log, c: *const d.Call, resource: []const u8) bool {
         if (std.mem.eql(u8, kind, "principal")) return false;
         // A dropped or expired connection stays out whatever the hook says.
         if (!reg.allows(c.conn.identity, .read, null, now)) return false;
-        return extra.vtable.visible(extra.ptr, c.conn.identity.principal, resource);
+        return extra.vtable.visible(extra.ptr, c.conn.identity, resource);
     }
     // Principal events reach only the principal, its
     // ancestors and admin. An unparseable ID is visible to admin alone.

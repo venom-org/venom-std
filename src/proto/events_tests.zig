@@ -710,9 +710,9 @@ const Creator = struct {
     resource: []const u8,
     asked: usize = 0,
 
-    pub fn visible(self: *Creator, principal: p.grants.Id, resource: []const u8) bool {
+    pub fn visible(self: *Creator, who: p.grants.Identity, resource: []const u8) bool {
         self.asked += 1;
-        return principal == p.grants.unknown and std.mem.eql(u8, resource, self.resource);
+        return who.principal == p.grants.unknown and who.floor == .outside and std.mem.eql(u8, resource, self.resource);
     }
 };
 
@@ -776,7 +776,7 @@ test "events: a visibility hook adds events the grant check drops, and nothing e
     try request(&d, &named, .{ .resources = .{"thing:t2"} });
     try has(&named, "denied.event_scope");
 
-    // The hook adds to a granted read; it never replaces the read on events.
+    // A caller without read on events is refused before the hook is asked.
     var none = try p.grants.Registry.init(a, "venom-test", .{ .unknown = &.{} });
     defer none.deinit();
     var blocked = connection();
@@ -785,4 +785,14 @@ test "events: a visibility hook adds events the grant check drops, and nothing e
     try request(&d, &blocked, .{ .after = zero });
     try has(&blocked, "denied.read");
     try t.expect(std.mem.indexOf(u8, blocked.output.items, "mine-replayed") == null);
+
+    // The hook sees the connection's floor: a bound connection is refused.
+    var floored = connection();
+    defer floored.deinit();
+    floored.registry = &reg;
+    floored.identity.floor = .{ .bound = p.grants.unknown };
+    const asked = hook.asked;
+    try request(&d, &floored, .{ .after = zero, .resources = .{"thing:t1"} });
+    try has(&floored, "denied.event_scope");
+    try t.expect(hook.asked > asked);
 }

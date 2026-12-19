@@ -397,6 +397,13 @@ Initialize `proto.events.Log` with the tool name, retention limits and optional
 a consistent current projection in the supplied bounded allocator. A null
 provider represents a product with no state entities.
 
+A product may set `log.visibility = proto.events.Visibility.init(&hook)`, where
+`hook` implements `visible(*Hook, proto.grants.Identity, resource) bool`. It is
+asked only about a resource the grant check refused, so it can show an event
+the grants would drop but never hide one. It is not asked about `principal:`
+resources or when the caller lacks read on events, and it runs synchronously on
+delivery with the connection's full identity, floor included.
+
 Run all state changes, `append`, snapshot capture and `log.tick()` on the same
 reactor thread. Prepare a transition first, append its redacted event, then
 commit state without further fallible work or yielding. Capture must not
