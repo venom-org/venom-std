@@ -52,6 +52,33 @@ pub const Snapshot = struct {
     }
 };
 
+/// Product-owned extra visibility. The Log asks it only for a resource the
+/// grant check refused: it can show more events to a principal, never fewer,
+/// and it is not asked about `principal:` resources or about the read right
+/// on events as a whole. It receives the caller's whole identity, floor
+/// included, so it can refuse a connection a floor confines. It runs
+/// synchronously on delivery: keep it cheap and do not block.
+pub const Visibility = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        visible: *const fn (*anyopaque, g.Identity, []const u8) bool,
+    };
+
+    pub fn init(impl: anytype) Visibility {
+        const T = @typeInfo(@TypeOf(impl)).pointer.child;
+        iface.assertImplements(VTable, T);
+        return .{ .ptr = impl, .vtable = &struct {
+            const vt: VTable = .{ .visible = visible };
+
+            fn visible(ptr: *anyopaque, who: g.Identity, resource: []const u8) bool {
+                return iface.cast(T, ptr).visible(who, resource);
+            }
+        }.vt };
+    }
+};
+
 const Entry = struct {
     seq: u64,
     at: i64,
@@ -93,6 +120,8 @@ pub const Log = struct {
     source: []u8,
     limits: Limits,
     snapshot: ?Snapshot,
+    /// Optional; set after init. Without it only the grant check decides.
+    visibility: ?Visibility = null,
     catalog: []const catalog.Entry = &catalog.entries,
     entries: std.ArrayList(Entry) = .empty,
     head: usize = 0,
@@ -352,7 +381,7 @@ pub const Log = struct {
             .{ .param = "resources" },
         );
 
-        if (!scope(c)) return c.fail("denied.event_scope", "event scope denied", struct {}{});
+        if (!scope(self, c)) return c.fail("denied.event_scope", "event scope denied", struct {}{});
         const after = c.str("after").?;
         var reason: ?[]const u8 = null;
         var seq: u64 = 0;
@@ -430,7 +459,7 @@ pub const Log = struct {
         var stamp: [32]u8 = undefined;
         const ts = try timestamp(&stamp);
         for (entities) |e| {
-            if (!selectedResource(c, e.resource) or !allowed(c, e.resource)) continue;
+            if (!selectedResource(c, e.resource) or !allowed(self, c, e.resource)) continue;
             var matches = false;
             for (e.event_types) |kind| if (selectedType(c, kind)) {
                 matches = true;
@@ -502,7 +531,7 @@ pub const Log = struct {
             if (e.seq > seq and
                 selectedType(c, e.type) and
                 selectedResource(c, e.resource) and
-                (e.public or allowed(c, e.resource)))
+                (e.public or allowed(self, c, e.resource)))
                 try send(c, e.bytesFor(c.conn.identity.principal));
         }
     }
@@ -538,7 +567,7 @@ pub const Log = struct {
     }
 
     fn deliver(self: *Log, c: *d.Call, sub: *Subscription, now: i64) !void {
-        if (!scope(c) or
+        if (!scope(self, c) or
             (if (c.conn.registry) |reg| reg.policy_revision != sub.policy_revision else false))
             return c.fail("denied.event_scope", "event scope changed", struct {}{});
         if (sub.generation != self.generation or sub.seq < self.low() - 1)
@@ -569,13 +598,19 @@ fn send(c: *d.Call, bytes: []const u8) !void {
     try c.item(value);
 }
 
-fn allowed(c: *const d.Call, resource: []const u8) bool {
+fn allowed(self: *const Log, c: *const d.Call, resource: []const u8) bool {
     const colon = std.mem.indexOfScalar(u8, resource, ':') orelse return false;
     const reg = c.conn.registry orelse return true;
     const kind = resource[0..colon];
     const id = resource[colon + 1 ..];
     const now = g.nowSeconds();
-    if (!reg.allows(c.conn.identity, .read, .{ .kind = kind, .id = id }, now)) return false;
+    if (!reg.allows(c.conn.identity, .read, .{ .kind = kind, .id = id }, now)) {
+        const extra = self.visibility orelse return false;
+        if (std.mem.eql(u8, kind, "principal")) return false;
+        // A dropped or expired connection stays out whatever the hook says.
+        if (!reg.allows(c.conn.identity, .read, null, now)) return false;
+        return extra.vtable.visible(extra.ptr, c.conn.identity, resource);
+    }
     // Principal events reach only the principal, its
     // ancestors and admin. An unparseable ID is visible to admin alone.
     if (!std.mem.eql(u8, kind, "principal")) return true;
@@ -584,10 +619,10 @@ fn allowed(c: *const d.Call, resource: []const u8) bool {
         reg.allows(c.conn.identity, .admin, null, now);
 }
 
-fn scope(c: *const d.Call) bool {
+fn scope(self: *const Log, c: *const d.Call) bool {
     if (c.conn.registry) |reg| {
         if (!reg.allows(c.conn.identity, .read, null, g.nowSeconds())) return false;
-        for (c.list("resources")) |r| if (!allowed(c, r.string)) return false;
+        for (c.list("resources")) |r| if (!allowed(self, c, r.string)) return false;
     }
     return true;
 }

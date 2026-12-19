@@ -705,3 +705,94 @@ test "events: a public event reaches a subscriber without read on its resource; 
     try request(&d, &named, .{ .resources = .{"look:root"} });
     try has(&named, "denied.event_scope");
 }
+
+const Creator = struct {
+    resource: []const u8,
+    asked: usize = 0,
+
+    pub fn visible(self: *Creator, who: p.grants.Identity, resource: []const u8) bool {
+        self.asked += 1;
+        return who.principal == p.grants.unknown and who.floor == .outside and std.mem.eql(u8, resource, self.resource);
+    }
+};
+
+test "events: a visibility hook adds events the grant check drops, and nothing else" {
+    const s = @import("schema.zig");
+    const reason: s.Field = .{
+        .name = "reason",
+        .summary = "reason",
+        .type = .{ .kind = .string },
+    };
+
+    const catalog = e.catalog.entries ++ [_]e.catalog.Entry{
+        .{ .name = "thing.pressed", .resource_kind = "thing", .fields = &.{reason} },
+    };
+
+    var log = try e.Log.init(a, "venom-test", .{}, null);
+    defer log.deinit();
+    log.catalog = &catalog;
+    try log.append("thing:t1", "thing.pressed", .{ .reason = "mine-replayed" });
+    try log.append("thing:t2", "thing.pressed", .{ .reason = "other-replayed" });
+    var reg = try p.grants.Registry.init(
+        a,
+        "venom-test",
+        .{ .unknown = &.{.{ .right = .read, .scope = "config:root" }} },
+    );
+
+    defer reg.deinit();
+    var d = try dispatcher(&log);
+    defer d.deinit();
+    const zero = try cursor(&log, 0);
+    defer a.free(zero);
+
+    // Without a hook the grant check decides alone.
+    var plain = connection();
+    defer plain.deinit();
+    plain.registry = &reg;
+    try request(&d, &plain, .{ .after = zero });
+    try t.expect(std.mem.indexOf(u8, plain.output.items, "mine-replayed") == null);
+
+    var hook: Creator = .{ .resource = "thing:t1" };
+    log.visibility = e.Visibility.init(&hook);
+    var c = connection();
+    defer c.deinit();
+    c.registry = &reg;
+    try request(&d, &c, .{ .after = zero, .follow = true });
+    try has(&c, "mine-replayed");
+    try t.expect(std.mem.indexOf(u8, c.output.items, "other-replayed") == null);
+    c.output.clearRetainingCapacity();
+    try log.append("thing:t1", "thing.pressed", .{ .reason = "mine-live" });
+    try log.append("thing:t2", "thing.pressed", .{ .reason = "other-live" });
+    try log.tick();
+    try has(&c, "mine-live");
+    try t.expect(std.mem.indexOf(u8, c.output.items, "other-live") == null);
+
+    // Naming a resource the hook shows is allowed; one it does not is denied.
+    var named = connection();
+    defer named.deinit();
+    named.registry = &reg;
+    try request(&d, &named, .{ .after = zero, .resources = .{"thing:t1"} });
+    try has(&named, "mine-replayed");
+    try request(&d, &named, .{ .resources = .{"thing:t2"} });
+    try has(&named, "denied.event_scope");
+
+    // A caller without read on events is refused before the hook is asked.
+    var none = try p.grants.Registry.init(a, "venom-test", .{ .unknown = &.{} });
+    defer none.deinit();
+    var blocked = connection();
+    defer blocked.deinit();
+    blocked.registry = &none;
+    try request(&d, &blocked, .{ .after = zero });
+    try has(&blocked, "denied.read");
+    try t.expect(std.mem.indexOf(u8, blocked.output.items, "mine-replayed") == null);
+
+    // The hook sees the connection's floor: a bound connection is refused.
+    var floored = connection();
+    defer floored.deinit();
+    floored.registry = &reg;
+    floored.identity.floor = .{ .bound = p.grants.unknown };
+    const asked = hook.asked;
+    try request(&d, &floored, .{ .after = zero, .resources = .{"thing:t1"} });
+    try has(&floored, "denied.event_scope");
+    try t.expect(hook.asked > asked);
+}
