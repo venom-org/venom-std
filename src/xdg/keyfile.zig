@@ -10,8 +10,9 @@
 //!
 //! The input is untrusted. Parsing never panics on any byte sequence and is
 //! bounded by `Limits`: a file over the limits, with invalid UTF-8, a NUL
-//! byte, a malformed line, a duplicate group or a duplicate key is rejected
-//! as a whole. A parsed `KeyFile` borrows the input bytes, which must outlive
+//! byte, a malformed line or a duplicate group is rejected
+//! as a whole. A key repeated in a group keeps its first value; later ones are
+//! ignored. A parsed `KeyFile` borrows the input bytes, which must outlive
 //! it.
 
 const std = @import("std");
@@ -21,7 +22,7 @@ pub const Limits = struct {
     max_bytes: usize = 1 << 20,
     /// Longest accepted line, comments included.
     max_line: usize = 16 << 10,
-    max_groups: usize = 256,
+    max_groups: usize = 4096,
     /// Entries over the whole file.
     max_entries: usize = 16 << 10,
 };
@@ -39,7 +40,6 @@ pub const ParseError = error{
     InvalidGroupName,
     InvalidKey,
     DuplicateGroup,
-    DuplicateKey,
     OutOfMemory,
 };
 
@@ -106,7 +106,7 @@ pub const Locale = struct {
     country: ?[]const u8,
     modifier: ?[]const u8,
 
-    const max_candidate = 3 * max_locale;
+    const max_candidate = 3 * max_locale + 2;
 
     /// Splits `lang_COUNTRY.ENCODING@MODIFIER`. Null for the `C` and `POSIX`
     /// locales, an empty language or a part longer than 64 bytes.
@@ -145,15 +145,15 @@ pub const Locale = struct {
         const modifier = self.modifier orelse "";
         return switch (i) {
             0 => if (country.len > 0 and modifier.len > 0)
-                std.fmt.bufPrint(buf, "{s}_{s}@{s}", .{ self.lang, country, modifier }) catch unreachable
+                std.fmt.bufPrint(buf, "{s}_{s}@{s}", .{ self.lang, country, modifier }) catch ""
             else
                 "",
             1 => if (country.len > 0)
-                std.fmt.bufPrint(buf, "{s}_{s}", .{ self.lang, country }) catch unreachable
+                std.fmt.bufPrint(buf, "{s}_{s}", .{ self.lang, country }) catch ""
             else
                 "",
             2 => if (modifier.len > 0)
-                std.fmt.bufPrint(buf, "{s}@{s}", .{ self.lang, modifier }) catch unreachable
+                std.fmt.bufPrint(buf, "{s}@{s}", .{ self.lang, modifier }) catch ""
             else
                 "",
             3 => self.lang,
@@ -207,7 +207,7 @@ pub const KeyFile = struct {
             const entry = try parseKey(key_text);
             if (entries.items.len >= limits.max_entries) return error.TooManyEntries;
             const slot = try keys.getOrPut(gpa, key_text);
-            if (slot.found_existing) return error.DuplicateKey;
+            if (slot.found_existing) continue;
             try entries.append(gpa, .{
                 .key = entry.key,
                 .locale = entry.locale,
@@ -253,7 +253,7 @@ fn parseKey(text: []const u8) error{InvalidKey}!struct { key: []const u8, locale
     if (std.mem.indexOfScalar(u8, text, '[')) |i| {
         if (text[text.len - 1] != ']') return error.InvalidKey;
         const l = text[i + 1 .. text.len - 1];
-        if (l.len == 0 or l.len > max_locale) return error.InvalidKey;
+        if (l.len == 0 or l.len > Locale.max_candidate) return error.InvalidKey;
         for (l) |ch| if (ch <= ' ' or ch == 0x7f or ch == '[' or ch == ']') return error.InvalidKey;
         key = text[0..i];
         locale = l;
@@ -392,8 +392,6 @@ test "keyfile: invalid files" {
         .{ "[]\n", error.InvalidGroupName },
         .{ "[a[b]\n", error.InvalidGroupName },
         .{ "[G]\n[G]\n", error.DuplicateGroup },
-        .{ "[G]\nName=a\nName=b\n", error.DuplicateKey },
-        .{ "[G]\nName[de]=a\nName[de]=b\n", error.DuplicateKey },
         .{ "[G]\n=x\n", error.InvalidKey },
         .{ "[G]\nNa me=x\n", error.InvalidKey },
         .{ "[G]\nName[]=x\n", error.InvalidKey },
@@ -406,6 +404,55 @@ test "keyfile: invalid files" {
     // The same key in different groups is fine.
     const ok = try KeyFile.parse(t.allocator, "[A]\nName=x\n[B]\nName=y\n", .{});
     ok.deinit(t.allocator);
+}
+
+test "keyfile: a repeated key keeps the first value" {
+    const kf = try KeyFile.parse(
+        t.allocator,
+        "[G]\nName=a\nName=b\nName[de]=x\nName[de]=y\n[H]\nName=c\n",
+        .{},
+    );
+    defer kf.deinit(t.allocator);
+    const g = kf.group("G").?;
+    try t.expectEqualStrings("a", g.get("Name").?);
+    try t.expectEqualStrings("x", g.getLocalized("Name", &.{"de"}).?);
+    try t.expectEqual(@as(usize, 2), g.entries.len);
+    try t.expectEqualStrings("c", kf.group("H").?.get("Name").?);
+}
+
+test "keyfile: an index.theme with hundreds of groups" {
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(t.allocator);
+    try src.appendSlice(t.allocator, "[Icon Theme]\nName=Hicolor\n");
+    for (0..700) |i| {
+        const sec = try std.fmt.allocPrint(t.allocator, "[{d}x{d}/apps]\nSize={d}\n", .{ i, i, i });
+        defer t.allocator.free(sec);
+        try src.appendSlice(t.allocator, sec);
+    }
+    const kf = try KeyFile.parse(t.allocator, src.items, .{});
+    defer kf.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 701), kf.groups.len);
+}
+
+test "keyfile: locale parts at the length limit" {
+    const part: [64]u8 = @splat('a');
+    const loc: []const u8 = &(part ++ "_".* ++ part ++ "@".* ++ part);
+    const src = "[G]\nName=d\nName[" ++ loc[0..] ++ "]=full\n";
+    const kf = try KeyFile.parse(t.allocator, src, .{});
+    defer kf.deinit(t.allocator);
+    const g = kf.group("G").?;
+    try t.expectEqualStrings("full", g.getLocalized("Name", &.{loc}).?);
+    try t.expectEqualStrings("d", g.getLocalized("Name", &.{"b"}).?);
+}
+
+test "keyfile: no leaks when allocation fails" {
+    const Run = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const kf = try KeyFile.parse(a, "[A]\nX=1\nY=2\n[B]\nX=3\nX=4\n", .{});
+            kf.deinit(a);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Run.run, .{});
 }
 
 test "keyfile: limits" {

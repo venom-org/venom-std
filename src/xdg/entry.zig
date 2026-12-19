@@ -227,7 +227,6 @@ test "entry: invalid files" {
         .{ "[Desktop Entry]\nType=Application\n", error.MissingName },
         .{ "[Desktop Entry]\nType=Application\nName=x\nTerminal=yes\n", error.InvalidBool },
         .{ "[Desktop Entry]\nType=Application\nName=x\\q\n", error.InvalidEscape },
-        .{ "[Desktop Entry]\nType=Application\nName=x\nName=y\n", error.DuplicateKey },
         .{ "Type=Application\n", error.InvalidLine },
     };
     for (bad) |c| try t.expectError(c[1], DesktopEntry.parse(t.allocator, c[0], .{}));
@@ -244,6 +243,12 @@ fn fuzzOne(_: void, smith: *t.Smith) anyerror!void {
         .limits = .{ .max_line = 512 },
     }) catch return;
     defer e.deinit();
+}
+
+test "entry: a repeated key keeps the first value" {
+    var e = try DesktopEntry.parse(t.allocator, "[Desktop Entry]\nType=Application\nName=x\nName=y\n", .{});
+    defer e.deinit();
+    try t.expectEqualStrings("x", e.name);
 }
 
 test "entry: fuzz arbitrary bytes" {

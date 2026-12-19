@@ -184,14 +184,14 @@ fn expand(
     if (s.sole) |code| switch (code) {
         'F', 'U' => {
             const list = if (code == 'F') ctx.files else ctx.urls;
-            for (list) |item| try out.append(gpa, try gpa.dupe(u8, item));
+            try out.ensureUnusedCapacity(gpa, list.len);
+            for (list) |item| out.appendAssumeCapacity(try gpa.dupe(u8, item));
             return;
         },
         'i' => {
             if (ctx.icon) |icon| if (icon.len > 0) {
                 try out.ensureUnusedCapacity(gpa, 2);
                 out.appendAssumeCapacity(try gpa.dupe(u8, "--icon"));
-                errdefer gpa.free(out.pop().?);
                 out.appendAssumeCapacity(try gpa.dupe(u8, icon));
             };
             return;
@@ -223,7 +223,8 @@ fn expand(
         arg.deinit(gpa);
         return;
     }
-    try out.append(gpa, try arg.toOwnedSlice(gpa));
+    try out.ensureUnusedCapacity(gpa, 1);
+    out.appendAssumeCapacity(try arg.toOwnedSlice(gpa));
 }
 
 // --- tests ---
@@ -284,6 +285,20 @@ test "exec: field codes" {
     try expectArgv("app %f", .{ .files = &.{"a b; $(x) \"q\""} }, &.{ "app", "a b; $(x) \"q\"" });
     for ([_][]const u8{ "app %x", "app %", "app a%", "app x%F", "app \"%F\"", "app x%i" }) |bad|
         try t.expectError(error.InvalidFieldCode, argv(t.allocator, bad, ctx));
+}
+
+test "exec: no leaks when allocation fails" {
+    const Run = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const got = try argv(a, "app \"a b\" %F %i --n=%c", .{
+                .files = &.{ "f1", "f2" },
+                .icon = "ico",
+                .name = "N",
+            });
+            freeArgv(a, got);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Run.run, .{});
 }
 
 test "exec: empty, long and hostile input" {
