@@ -23,6 +23,7 @@
 //! It does not look at the environment: `baseDirs` builds the search path.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const root = @import("root.zig");
 const keyfile = @import("keyfile.zig");
 
@@ -62,13 +63,10 @@ pub const Options = struct {
 /// each data directory (`xdg.dataDirs`), then `/usr/share/pixmaps`. Without a
 /// usable `$HOME` the first one is left out. Free with `xdg.freePaths`.
 pub fn baseDirs(gpa: std.mem.Allocator, options: root.Options) ![][]u8 {
-    const data = try root.dataDirs(gpa, "icons", options);
-    var list: std.ArrayList([]u8) = .empty;
+    var list: std.ArrayList([]u8) = .fromOwnedSlice(try root.dataDirs(gpa, "icons", options));
     errdefer list.deinit(gpa);
     errdefer for (list.items) |p| gpa.free(p);
-    try list.ensureTotalCapacity(gpa, data.len + 2);
-    list.appendSliceAssumeCapacity(data);
-    gpa.free(data);
+    try list.ensureUnusedCapacity(gpa, 2);
     if (homeDir(options)) |home| {
         const dir = try std.fmt.allocPrint(gpa, "{s}/.icons", .{std.mem.trimEnd(u8, home, "/")});
         list.insertAssumeCapacity(0, dir);
@@ -173,8 +171,9 @@ pub const Resolver = struct {
         var chain_buf: [max_themes][]const u8 = undefined;
         var chain: std.ArrayList([]const u8) = .initBuffer(&chain_buf);
         const first = theme orelse "";
-        try self.collect(&chain, if (first.len == 0) fallback_theme else first, 0);
-        try self.collect(&chain, fallback_theme, 0);
+        // The last slot is kept for hicolor, however long the chain is.
+        try self.collect(&chain, if (first.len == 0) fallback_theme else first, 0, chain.capacity - 1);
+        try self.collect(&chain, fallback_theme, 0, chain.capacity);
 
         for (chain.items) |theme_name| {
             const th = (try self.load(theme_name)) orelse continue;
@@ -190,13 +189,14 @@ pub const Resolver = struct {
         chain: *std.ArrayList([]const u8),
         name: []const u8,
         depth: usize,
+        limit: usize,
     ) std.mem.Allocator.Error!void {
-        if (depth >= max_depth or chain.items.len == chain.capacity) return;
+        if (depth >= max_depth or chain.items.len >= limit) return;
         if (!validName(name)) return;
         for (chain.items) |seen| if (std.mem.eql(u8, seen, name)) return;
         const th = (try self.load(name)) orelse return;
         chain.appendAssumeCapacity(self.themeKey(name));
-        for (th.inherits) |parent| try self.collect(chain, parent, depth + 1);
+        for (th.inherits) |parent| try self.collect(chain, parent, depth + 1, limit);
     }
 
     /// The stored copy of a theme name that `load` has seen.
@@ -287,6 +287,8 @@ pub const Resolver = struct {
         for (self.base_dirs) |base| {
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const path = std.fmt.bufPrint(&buf, "{s}/{s}/index.theme", .{ base, name }) catch continue;
+            // Only a regular file: opening a FIFO would block.
+            if (!self.isFile(path)) continue;
             const bytes = std.Io.Dir.cwd().readFileAlloc(
                 self.io,
                 path,
@@ -673,6 +675,65 @@ test "icons: a long Inherits chain stops at the depth limit" {
     defer r.deinit();
     try tree.expect(&r, "share/icons/t3/d/near.png", "near", "t0", 16, 1);
     try tree.expect(&r, null, "far", "t0", 16, 1);
+}
+
+test "icons: an index.theme that is no regular file is skipped" {
+    var tree = try Tree.init();
+    defer tree.deinit();
+    try tree.write("home-icons/dirtheme/index.theme/x", "");
+    try tree.write("home-icons/dirtheme/16/i.png", "");
+    try tree.write("share/icons/hicolor/index.theme", hicolor_index);
+    try tree.write("share/icons/hicolor/48x48/apps/i.png", "");
+    if (builtin.os.tag == .linux) {
+        try tree.tmp.dir.createDirPath(t.io, "home-icons/fifo");
+        const path = try tree.abs("home-icons/fifo/index.theme");
+        defer t.allocator.free(path);
+        const z = try t.allocator.dupeSentinel(u8, path, 0);
+        defer t.allocator.free(z);
+        const rc = std.os.linux.mknodat(std.os.linux.AT.FDCWD, z, std.os.linux.S.IFIFO | 0o600, 0);
+        try t.expectEqual(@as(usize, 0), rc);
+    }
+    var r = tree.resolver();
+    defer r.deinit();
+    try tree.expect(&r, "share/icons/hicolor/48x48/apps/i.png", "i", "dirtheme", 48, 1);
+    try tree.expect(&r, "share/icons/hicolor/48x48/apps/i.png", "i", "fifo", 48, 1);
+}
+
+test "icons: hicolor is searched after a full Inherits chain" {
+    var tree = try Tree.init();
+    defer tree.deinit();
+    // A root theme listing max_parents parents, each with its own parent,
+    // fills the chain past max_themes.
+    try tree.write("share/icons/wide/index.theme", "[Icon Theme]\nInherits=w0,w1,w2,w3,w4,w5,w6,w7\n");
+    for (0..8) |i| {
+        var p: [64]u8 = undefined;
+        var b: [64]u8 = undefined;
+        try tree.write(
+            try std.fmt.bufPrint(&p, "share/icons/w{d}/index.theme", .{i}),
+            try std.fmt.bufPrint(&b, "[Icon Theme]\nInherits=v{d}\n", .{i}),
+        );
+        try tree.write(
+            try std.fmt.bufPrint(&p, "share/icons/v{d}/index.theme", .{i}),
+            "[Icon Theme]\n",
+        );
+    }
+    try tree.write("share/icons/hicolor/index.theme", hicolor_index);
+    try tree.write("share/icons/hicolor/48x48/apps/h.png", "");
+    var r = tree.resolver();
+    defer r.deinit();
+    try tree.expect(&r, "share/icons/hicolor/48x48/apps/h.png", "h", "wide", 48, 1);
+}
+
+test "icons: base directories survive allocation failure" {
+    try t.checkAllAllocationFailures(t.allocator, struct {
+        fn run(a: std.mem.Allocator) !void {
+            const environ: std.process.Environ = .{
+                .block = .{ .slice = &[_:null]?[*:0]const u8{ "HOME=/h", "XDG_DATA_DIRS=/opt/share" } },
+            };
+            const dirs = try baseDirs(a, .{ .environ = environ, .uid = 0 });
+            root.freePaths(a, dirs);
+        }
+    }.run, .{});
 }
 
 test "icons: base directories" {
