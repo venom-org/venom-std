@@ -7,7 +7,8 @@
 //! chain depth first, then `hicolor`, picking in each theme the directory that
 //! matches the size and scale (`DirectoryMatchesSize`) or else the closest one
 //! (`DirectorySizeDistance`); then the loose files directly in the icon base
-//! directories, `/usr/share/pixmaps` among them. An absolute icon name is a
+//! directories, `/usr/share/pixmaps` among them (`baseDirsWithPrefixes` adds the
+//! `icons` and `pixmaps` of the data directories derived from `PATH`). An absolute icon name is a
 //! path and is returned as it is, without looking at the disk.
 //!
 //! It returns a path only: image files are never opened or decoded.
@@ -26,6 +27,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const root = @import("root.zig");
 const keyfile = @import("keyfile.zig");
+const prefixes = @import("prefixes.zig");
 
 /// The theme every theme falls back to.
 pub const fallback_theme = "hicolor";
@@ -63,15 +65,34 @@ pub const Options = struct {
 /// each data directory (`xdg.dataDirs`), then `/usr/share/pixmaps`. Without a
 /// usable `$HOME` the first one is left out. Free with `xdg.freePaths`.
 pub fn baseDirs(gpa: std.mem.Allocator, options: root.Options) ![][]u8 {
+    return baseDirsWithPrefixes(gpa, options, &.{});
+}
+
+/// `baseDirs` plus the data directories derived from `PATH`
+/// (`xdg.prefixes.dirs` with no subdirectory): `icons` in each of them comes
+/// after the XDG ones, and `pixmaps` in each after `/usr/share/pixmaps`.
+pub fn baseDirsWithPrefixes(
+    gpa: std.mem.Allocator,
+    options: root.Options,
+    prefix_dirs: []const []const u8,
+) ![][]u8 {
     var list: std.ArrayList([]u8) = .fromOwnedSlice(try root.dataDirs(gpa, "icons", options));
     errdefer list.deinit(gpa);
     errdefer for (list.items) |p| gpa.free(p);
-    try list.ensureUnusedCapacity(gpa, 2);
+    try list.ensureUnusedCapacity(gpa, 2 + 2 * prefix_dirs.len);
     if (homeDir(options)) |home| {
         const dir = try std.fmt.allocPrint(gpa, "{s}/.icons", .{std.mem.trimEnd(u8, home, "/")});
         list.insertAssumeCapacity(0, dir);
     }
+    for (prefix_dirs) |dir| {
+        const icons_dir = try std.fmt.allocPrint(gpa, "{s}/icons", .{dir});
+        list.appendAssumeCapacity(icons_dir);
+    }
     list.appendAssumeCapacity(try gpa.dupe(u8, pixmaps_dir));
+    for (prefix_dirs) |dir| {
+        const loose = try std.fmt.allocPrint(gpa, "{s}/pixmaps", .{dir});
+        list.appendAssumeCapacity(loose);
+    }
     return list.toOwnedSlice(gpa);
 }
 
@@ -752,6 +773,49 @@ test "icons: base directories" {
     defer root.freePaths(a, bare);
     try t.expectEqual(@as(usize, 3), bare.len);
     try t.expectEqualStrings("/usr/local/share/icons", bare[0]);
+}
+
+test "icons: base directories with PATH prefixes" {
+    const a = t.allocator;
+    const environ: std.process.Environ = .{
+        .block = .{ .slice = &[_:null]?[*:0]const u8{ "HOME=/h", "XDG_DATA_DIRS=/opt/share" } },
+    };
+    const dirs = try baseDirsWithPrefixes(a, .{ .environ = environ, .uid = 0 }, &.{ "/p/share", "/q/share" });
+    defer root.freePaths(a, dirs);
+    const want = [_][]const u8{
+        "/h/.icons",
+        "/h/.local/share/icons",
+        "/opt/share/icons",
+        "/p/share/icons",
+        "/q/share/icons",
+        pixmaps_dir,
+        "/p/share/pixmaps",
+        "/q/share/pixmaps",
+    };
+    try t.expectEqual(want.len, dirs.len);
+    for (want, dirs) |w, d| try t.expectEqualStrings(w, d);
+}
+
+test "icons: an icon and a loose icon under a PATH prefix resolve" {
+    var tree = try Tree.init();
+    defer tree.deinit();
+    try tree.write("pfx/bin/.keep", "");
+    try tree.write("pfx/share/icons/hicolor/48x48/apps/pfxapp.png", "");
+    try tree.write("pfx/share/pixmaps/loose.png", "");
+    const path = try std.fmt.allocPrint(t.allocator, "{s}/pfx/bin", .{tree.root});
+    defer t.allocator.free(path);
+    const extra = try prefixes.dirs(t.allocator, t.io, path, &.{}, null, .{});
+    defer root.freePaths(t.allocator, extra);
+    const bases = try baseDirsWithPrefixes(t.allocator, .{ .uid = 0 }, extra);
+    defer root.freePaths(t.allocator, bases);
+    var r: Resolver = .init(t.allocator, t.io, .{ .base_dirs = bases });
+    defer r.deinit();
+    const theme = (try r.resolve("pfxapp", "hicolor", 48, 1)).?;
+    defer t.allocator.free(theme);
+    try t.expect(std.mem.endsWith(u8, theme, "pfx/share/icons/hicolor/48x48/apps/pfxapp.png"));
+    const loose = (try r.resolve("loose", "hicolor", 48, 1)).?;
+    defer t.allocator.free(loose);
+    try t.expect(std.mem.endsWith(u8, loose, "pfx/share/pixmaps/loose.png"));
 }
 
 test "icons: resolving survives allocation failure" {
