@@ -67,7 +67,12 @@ pub fn dirs(
         const share = try std.fmt.allocPrint(gpa, "{s}/share", .{prefix});
         defer gpa.free(share);
         const real = try realPath(gpa, io, share) orelse continue;
-        if (contains(seen.items, real) or try knownSub(gpa, io, seen.items, share, subdir)) {
+        const dup = contains(seen.items, real) or
+            knownSub(gpa, io, seen.items, share, subdir) catch |err| {
+                gpa.free(real);
+                return err;
+            };
+        if (dup) {
             gpa.free(real);
             continue;
         }
