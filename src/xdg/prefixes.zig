@@ -30,7 +30,9 @@ pub const Limits = struct {
 /// value), first entry first, as `<dir>[/<subdir>]` where `subdir` is one path
 /// component such as `applications`. `known` are the data directories the
 /// caller already searches (for example `xdg.dataDirs(gpa, null, options)`),
-/// not returned again. Free with `xdg.freePaths`.
+/// not returned again. An entry matches a prefix when it is the prefix's `share`
+/// directory or, with `subdir` set, its `share/<subdir>`: both
+/// `xdg.dataDirs(gpa, null, ...)` and `xdg.dataDirs(gpa, subdir, ...)` work. Free with `xdg.freePaths`.
 pub fn dirs(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -65,7 +67,7 @@ pub fn dirs(
         const share = try std.fmt.allocPrint(gpa, "{s}/share", .{prefix});
         defer gpa.free(share);
         const real = try realPath(gpa, io, share) orelse continue;
-        if (contains(seen.items, real)) {
+        if (contains(seen.items, real) or try knownSub(gpa, io, seen.items, share, subdir)) {
             gpa.free(real);
             continue;
         }
@@ -82,6 +84,23 @@ pub fn dirs(
         }));
     }
     return list.toOwnedSlice(gpa);
+}
+
+/// Whether `<share>/<subdir>` resolves to one of `seen`: a caller may pass
+/// `known` at the level of `subdir` (`xdg.dataDirs(gpa, "applications", ...)`).
+fn knownSub(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    seen: []const []u8,
+    share: []const u8,
+    subdir: ?[]const u8,
+) std.mem.Allocator.Error!bool {
+    const sub = subdir orelse return false;
+    const joined = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ share, sub });
+    defer gpa.free(joined);
+    const real = try realPath(gpa, io, joined) orelse return false;
+    defer gpa.free(real);
+    return contains(seen, real);
 }
 
 /// `<prefix>` for an absolute `PATH` entry `<prefix>/bin`, or null. The
@@ -208,6 +227,30 @@ test "prefixes: known dirs, repeats and links count once" {
     defer t.allocator.free(want_c);
     try t.expectEqualStrings(want_b, got[0]);
     try t.expectEqualStrings(want_c, got[1]);
+}
+
+test "prefixes: known dirs at subdir level match their prefix" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try f.mkdir("a/bin");
+    try f.mkdir("a/share/applications");
+    try f.mkdir("b/bin");
+    try f.mkdir("b/share/applications");
+    const a = try f.join("a/bin");
+    defer t.allocator.free(a);
+    const b = try f.join("b/bin");
+    defer t.allocator.free(b);
+    const path = try std.fmt.allocPrint(t.allocator, "{s}:{s}", .{ a, b });
+    defer t.allocator.free(path);
+    const known = try f.join("a/share/applications");
+    defer t.allocator.free(known);
+
+    const got = try dirs(t.allocator, t.io, path, &.{known}, "applications", .{});
+    defer root.freePaths(t.allocator, got);
+    try t.expectEqual(@as(usize, 1), got.len);
+    const want = try f.join("b/share/applications");
+    defer t.allocator.free(want);
+    try t.expectEqualStrings(want, got[0]);
 }
 
 test "prefixes: relative, non-bin, root and missing entries are ignored" {

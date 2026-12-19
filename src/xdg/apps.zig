@@ -22,7 +22,8 @@
 //!
 //! `scan` only reads the directories it is given. To also read the data
 //! directories of package managers outside the XDG ones, add
-//! `prefixes.dirs(..., "applications", ...)` after the XDG directories.
+//! `prefixes.dirs(..., "applications", ...)` after the XDG directories (a prefix that is already one of them, as
+//! `<prefix>/share` or `<prefix>/share/applications`, is not added again).
 //!
 //! `match` is the lookup from a process name, such as a pane's foreground
 //! program, to an entry. It does not look at `PATH`, `env` wrappers or
