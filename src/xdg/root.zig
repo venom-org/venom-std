@@ -35,12 +35,14 @@ const std = @import("std");
 pub const keyfile = @import("keyfile.zig");
 pub const exec = @import("exec.zig");
 pub const entry = @import("entry.zig");
+pub const apps = @import("apps.zig");
 pub const DesktopEntry = entry.DesktopEntry;
 
 test {
     _ = keyfile;
     _ = exec;
     _ = entry;
+    _ = apps;
 }
 
 pub const Kind = enum { config, data, state, cache, runtime };
