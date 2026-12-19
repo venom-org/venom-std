@@ -91,13 +91,16 @@ pub fn load(
     name: [:0]const u8,
     now: i64,
 ) !void {
-    const st = os.statAt(dir, name, c.AT.SYMLINK_NOFOLLOW) catch return;
-    if ((st.mode & c.S.IFMT) != c.S.IFREG or
-        st.uid != c.getuid() or
+    // Checked on the open descriptor: a FIFO or a symlink swapped in fails
+    // the open instead of blocking or redirecting the daemon's start.
+    const file = sys.fs.openFile(dir, name, .{}) catch return;
+    defer file.close();
+    const st = file.stat;
+    if (st.uid != c.getuid() or
         st.mode & 0o077 != 0 or
         st.nlink != 1) return;
 
-    const bytes = sys.fs.readFileBounded(gpa, dir, name, max_bytes) catch |err|
+    const bytes = file.readAlloc(gpa, max_bytes) catch |err|
         return if (err == error.OutOfMemory) err else {};
     defer gpa.free(bytes);
     var parsed = std.json.parseFromSlice(
@@ -142,4 +145,18 @@ fn validLabel(label: []const u8) bool {
     if (label.len > 64) return false;
     for (label) |ch| if (ch < 32 or ch == 127) return false;
     return true;
+}
+
+extern "c" fn mkfifoat(dir: c.fd_t, path: [*:0]const u8, mode: c.mode_t) c_int;
+
+test "load: a FIFO restores nothing and does not block" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectEqual(@as(c_int, 0), mkfifoat(tmp.dir.handle, "bound", 0o600));
+    var reg = try grants.Registry.init(std.testing.allocator, "venom-test", .{});
+    defer reg.deinit();
+    const before = reg.entries.items.len;
+    try load(std.testing.allocator, &reg, tmp.dir.handle, "bound", 0);
+    try std.testing.expectEqual(before, reg.entries.items.len);
+    try std.testing.expect(!reg.bound_dirty);
 }

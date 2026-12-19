@@ -20,7 +20,7 @@ pub const modules = [_]Module{
     .{ .name = "cli", .imports = &.{ "iface", "sys", "xdg", "proto" } },
     .{ .name = "log", .imports = &.{ "iface", "sys" }, .libc = true },
     .{ .name = "secrets", .imports = &.{ "iface", "proto", "cli", "cfg" }, .libc = true },
-    .{ .name = "xdg", .imports = &.{"iface"} },
+    .{ .name = "xdg", .imports = &.{ "iface", "sys" }, .libc = true },
     .{ .name = "supervisor", .imports = &.{ "iface", "sys", "log" }, .libc = true },
     .{ .name = "app", .imports = &.{ "iface", "xdg", "proto" }, .libc = true },
 };

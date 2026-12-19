@@ -5,30 +5,50 @@ const posix = @import("posix.zig");
 const c = posix.c;
 const is_linux = posix.is_linux;
 
-pub const Stat = struct { mode: u32, uid: u32, nlink: u64 };
+pub const Stat = struct { mode: u32, uid: u32, nlink: u64, size: u64 };
 
 pub fn statAt(dir: c.fd_t, path: [:0]const u8, flags: u32) !Stat {
+    return stat(dir, path, flags) catch |err| switch (err) {
+        error.FileNotFound => error.FileNotFound,
+        else => error.InsecurePath,
+    };
+}
+
+/// statx(2) on Linux, fstatat(2) elsewhere. `path` empty with `AT.EMPTY_PATH`
+/// on Linux is the descriptor `dir` itself.
+fn stat(dir: c.fd_t, path: [:0]const u8, flags: u32) Error!Stat {
     if (is_linux) {
         var st: std.os.linux.Statx = undefined;
         if (c.statx(
             dir,
             path,
             flags,
-            .{ .TYPE = true, .MODE = true, .UID = true, .NLINK = true },
+            .{ .TYPE = true, .MODE = true, .UID = true, .NLINK = true, .SIZE = true },
             &st,
-        ) < 0) return switch (c.errno(-1)) {
-            .NOENT => error.FileNotFound,
-            else => error.InsecurePath,
-        };
-        return .{ .mode = st.mode, .uid = st.uid, .nlink = st.nlink };
+        ) < 0) return fail();
+        return .{ .mode = st.mode, .uid = st.uid, .nlink = st.nlink, .size = st.size };
     } else {
         var st: c.Stat = undefined;
-        if (c.fstatat(dir, path, &st, @intCast(flags)) < 0) return switch (c.errno(-1)) {
-            .NOENT => error.FileNotFound,
-            else => error.InsecurePath,
-        };
-        return .{ .mode = st.mode, .uid = st.uid, .nlink = st.nlink };
+        if (c.fstatat(dir, path, &st, @intCast(flags)) < 0) return fail();
+        return fromStat(st);
     }
+}
+
+fn fromStat(st: c.Stat) Stat {
+    return .{
+        .mode = st.mode,
+        .uid = st.uid,
+        .nlink = st.nlink,
+        .size = @intCast(st.size),
+    };
+}
+
+/// fstat(2): what the open descriptor `fd` is, whatever its name points at now.
+pub fn fstat(fd: c.fd_t) Error!Stat {
+    if (is_linux) return stat(fd, "", c.AT.EMPTY_PATH);
+    var st: c.Stat = undefined;
+    if (c.fstat(fd, &st) < 0) return fail();
+    return fromStat(st);
 }
 
 /// What the file helpers below report. `Symlink` is a symlink (or a
@@ -40,6 +60,8 @@ pub const Error = error{
     FileNotFound,
     FileTooBig,
     InvalidPath,
+    /// Not a regular file: a directory, FIFO, socket or device.
+    NotFile,
     Unexpected,
 };
 
@@ -79,34 +101,82 @@ pub fn readAll(fd: c.fd_t, buf: []u8) Error!usize {
     return len;
 }
 
-/// The whole of `name` in `dir` (`c.AT.FDCWD` for a path), never through a
-/// symlink at `name` and never blocking on a FIFO. More than `max` bytes fails
-/// with `FileTooBig`. The caller frees the result.
+pub const OpenOptions = struct {
+    /// Follow a symlink at the name. Off, one fails with `Symlink`.
+    follow_symlinks: bool = false,
+};
+
+/// A regular file open for reading, and what fstat said about it.
+pub const File = struct {
+    fd: c.fd_t,
+    stat: Stat,
+
+    pub fn close(self: File) void {
+        posix.close(self.fd);
+    }
+
+    /// The rest of the file. More than `max` bytes fails with `FileTooBig`.
+    /// The caller frees the result.
+    pub fn readAlloc(
+        self: File,
+        gpa: std.mem.Allocator,
+        max: usize,
+    ) (Error || error{OutOfMemory})![]u8 {
+        if (self.stat.size > max) return error.FileTooBig;
+        var list: std.ArrayList(u8) = .empty;
+        errdefer list.deinit(gpa);
+        while (list.items.len <= max) {
+            try list.ensureUnusedCapacity(gpa, @min(max + 1 - list.items.len, 64 * 1024));
+            const free = list.unusedCapacitySlice();
+            const n = try readAll(self.fd, free[0..@min(free.len, max + 1 - list.items.len)]);
+            if (n == 0) break;
+            list.items.len += n;
+        }
+        if (list.items.len > max) return error.FileTooBig;
+        return list.toOwnedSlice(gpa);
+    }
+};
+
+/// Opens `name` in `dir` (`c.AT.FDCWD` for a path) for reading and checks, on
+/// the open descriptor, that it is a regular file; anything else fails with
+/// `NotFile`. The kind is read from the descriptor, so a file swapped in after
+/// a check on the name cannot slip through, and the open never blocks, so a
+/// FIFO or a device fails here instead of hanging the caller. Close the
+/// result.
+pub fn openFile(dir: c.fd_t, name: []const u8, options: OpenOptions) Error!File {
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, 0) != null) return error.InvalidPath;
+    var buf: [std.fs.max_path_bytes:0]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.InvalidPath;
+    const fd = c.openat(
+        dir,
+        z,
+        .{
+            .ACCMODE = .RDONLY,
+            .NOFOLLOW = !options.follow_symlinks,
+            .CLOEXEC = true,
+            .NONBLOCK = true,
+            .NOCTTY = true,
+        },
+    );
+    if (fd < 0) return fail();
+    errdefer posix.close(fd);
+    const st = try fstat(fd);
+    if (st.mode & c.S.IFMT != c.S.IFREG) return error.NotFile;
+    return .{ .fd = fd, .stat = st };
+}
+
+/// The whole of `name` in `dir` (`c.AT.FDCWD` for a path): `openFile`, so a
+/// regular file only, never through a symlink at `name` and never blocking.
+/// More than `max` bytes fails with `FileTooBig`. The caller frees the result.
 pub fn readFileBounded(
     gpa: std.mem.Allocator,
     dir: c.fd_t,
     name: [:0]const u8,
     max: usize,
 ) (Error || error{OutOfMemory})![]u8 {
-    const fd = c.openat(
-        dir,
-        name,
-        .{ .ACCMODE = .RDONLY, .NOFOLLOW = true, .CLOEXEC = true, .NONBLOCK = true },
-    );
-    if (fd < 0) return fail();
-    defer posix.close(fd);
-
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(gpa);
-    while (list.items.len <= max) {
-        try list.ensureUnusedCapacity(gpa, @min(max + 1 - list.items.len, 64 * 1024));
-        const free = list.unusedCapacitySlice();
-        const n = try readAll(fd, free[0..@min(free.len, max + 1 - list.items.len)]);
-        if (n == 0) break;
-        list.items.len += n;
-    }
-    if (list.items.len > max) return error.FileTooBig;
-    return list.toOwnedSlice(gpa);
+    const file = try openFile(dir, name, .{});
+    defer file.close();
+    return file.readAlloc(gpa, max);
 }
 
 /// `mkdir -p path`: creates each missing directory with `mode` (the umask
@@ -285,6 +355,42 @@ test "readFileBounded: limit, missing file, symlink" {
     try std.testing.expectError(error.FileTooBig, readFileBounded(a, tmp.dir.handle, "f", 4));
     try std.testing.expectError(error.FileNotFound, readFileBounded(a, tmp.dir.handle, "n", 4));
     try std.testing.expectError(error.Symlink, readFileBounded(a, tmp.dir.handle, "l", 9));
+}
+
+extern "c" fn mkfifoat(dir: c.fd_t, path: [*:0]const u8, mode: c.mode_t) c_int;
+
+test "openFile: only regular files, checked on the descriptor, without blocking" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = std.testing.allocator;
+    const dir = tmp.dir.handle;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "12345" });
+    try tmp.dir.symLink(std.testing.io, "f", "l", .{});
+    try tmp.dir.createDir(std.testing.io, "d", .default_dir);
+    try std.testing.expectEqual(@as(c_int, 0), mkfifoat(dir, "p", 0o600));
+    try tmp.dir.symLink(std.testing.io, "p", "lp", .{});
+
+    const f = try openFile(dir, "f", .{});
+    defer f.close();
+    try std.testing.expectEqual(@as(u64, 5), f.stat.size);
+    try std.testing.expectEqual(@as(u64, 1), f.stat.nlink);
+    try std.testing.expectError(error.FileTooBig, f.readAlloc(a, 4));
+
+    // A symlink is refused unless asked for; then its target is checked.
+    try std.testing.expectError(error.Symlink, openFile(dir, "l", .{}));
+    const l = try openFile(dir, "l", .{ .follow_symlinks = true });
+    defer l.close();
+    const bytes = try l.readAlloc(a, 5);
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("12345", bytes);
+
+    // A FIFO with no writer would block a plain open.
+    try std.testing.expectError(error.NotFile, openFile(dir, "p", .{}));
+    try std.testing.expectError(error.NotFile, openFile(dir, "lp", .{ .follow_symlinks = true }));
+    try std.testing.expectError(error.NotFile, readFileBounded(a, dir, "p", 9));
+    try std.testing.expectError(error.NotFile, openFile(dir, "d", .{}));
+    try std.testing.expectError(error.InvalidPath, openFile(dir, "", .{}));
+    try std.testing.expectError(error.InvalidPath, openFile(dir, "f\x00", .{}));
 }
 
 test "makeDirs follows symlinks, makeDirsNoFollow refuses them and .." {

@@ -28,6 +28,7 @@ const builtin = @import("builtin");
 const root = @import("root.zig");
 const keyfile = @import("keyfile.zig");
 const prefixes = @import("prefixes.zig");
+const sys = @import("sys");
 
 /// The theme every theme falls back to.
 pub const fallback_theme = "hicolor";
@@ -308,14 +309,13 @@ pub const Resolver = struct {
         for (self.base_dirs) |base| {
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const path = std.fmt.bufPrint(&buf, "{s}/{s}/index.theme", .{ base, name }) catch continue;
-            // Only a regular file: opening a FIFO would block.
-            if (!self.isFile(path)) continue;
-            const bytes = std.Io.Dir.cwd().readFileAlloc(
-                self.io,
-                path,
-                self.gpa,
-                .limited(index_limits.max_bytes),
-            ) catch |err| switch (err) {
+            // A regular file only, checked on the open descriptor; the open
+            // does not block on a FIFO.
+            const file = sys.fs.openFile(sys.c.AT.FDCWD, path, .{ .follow_symlinks = true }) catch
+                continue;
+            defer file.close();
+            const max = index_limits.max_bytes;
+            const bytes = file.readAlloc(self.gpa, max) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };

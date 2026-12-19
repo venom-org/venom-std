@@ -34,6 +34,7 @@ const entry = @import("entry.zig");
 const exec = @import("exec.zig");
 const prefixes = @import("prefixes.zig");
 const root_mod = @import("root.zig");
+const sys = @import("sys");
 
 pub const Limits = struct {
     /// Desktop files read over the whole scan.
@@ -267,15 +268,14 @@ const Scanner = struct {
         }
         self.files_read += 1;
 
-        const st = dir.statFile(self.io, name, .{}) catch {
+        // The kind is checked on the open descriptor, and the open does not
+        // block: a FIFO swapped in for the file is skipped, not waited on.
+        const opened = sys.fs.openFile(dir.handle, name, .{ .follow_symlinks = true }) catch {
             self.skipped += 1;
             return;
         };
-        if (st.kind != .file or st.size > limits.max_file_bytes) {
-            self.skipped += 1;
-            return;
-        }
-        const bytes = dir.readFileAlloc(self.io, name, self.gpa, .limited(limits.max_file_bytes)) catch |err| switch (err) {
+        defer opened.close();
+        const bytes = opened.readAlloc(self.gpa, limits.max_file_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 self.skipped += 1;
@@ -599,6 +599,43 @@ test "apps: directory link loops, oversized and non-regular files are skipped" {
     try t.expectEqualStrings("ok.desktop", got[2]);
     try t.expect(l.skipped >= 3);
     try t.expect(!l.truncated);
+}
+
+extern "c" fn mkfifoat(dir: sys.c.fd_t, path: [*:0]const u8, mode: sys.c.mode_t) c_int;
+
+test "apps: a FIFO is skipped without blocking, even one swapped in for a file" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try write(f.tmp.dir, "user/ok.desktop", app("ok", ""));
+    var user = try f.tmp.dir.openDir(t.io, "user", .{});
+    defer user.close(t.io);
+    try t.expectEqual(@as(c_int, 0), mkfifoat(user.handle, "fifo.desktop", 0o600));
+    try t.expectEqual(@as(c_int, 0), mkfifoat(user.handle, "swapped.desktop", 0o600));
+    try f.tmp.dir.symLink(t.io, "fifo.desktop", "user/linked.desktop", .{});
+
+    var l = try scan(t.allocator, t.io, &f.dirs(), .{});
+    defer l.deinit();
+    try t.expectEqual(@as(usize, 1), l.apps.len);
+    try t.expectEqualStrings("ok.desktop", l.apps[0].id);
+    try t.expect(l.skipped >= 1);
+
+    // As if the directory listing had said a regular file and the FIFO came
+    // after: the file itself is opened and refused.
+    var s: Scanner = .{
+        .gpa = t.allocator,
+        .io = t.io,
+        .options = .{},
+        .arena = .init(t.allocator),
+    };
+    defer {
+        s.seen.deinit(t.allocator);
+        s.id.deinit(t.allocator);
+        s.apps.deinit(t.allocator);
+        s.arena.deinit();
+    }
+    try s.file(user, "swapped.desktop", 0);
+    try t.expectEqual(@as(usize, 1), s.skipped);
+    try t.expectEqual(@as(usize, 0), s.apps.items.len);
 }
 
 test "apps: limits on files, depth and directories" {

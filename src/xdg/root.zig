@@ -29,8 +29,9 @@
 //! Following the XDG spec, an unset, empty or relative variable is ignored.
 //!
 //! The environment is supplied by the caller (normally
-//! `process.Init.minimal.environ`) so the module has no hidden global state
-//! and does not need libc. Returned paths belong to the caller's allocator.
+//! `process.Init.minimal.environ`) so the module has no hidden global state.
+//! Files are read through `sys`, which links libc. Returned paths belong to the
+//! caller's allocator.
 
 const std = @import("std");
 
