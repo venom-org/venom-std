@@ -18,6 +18,12 @@
 //! The system-wide config directories in `$XDG_CONFIG_DIRS` (`/etc/xdg` by
 //! default) use the same `<dir>/<tool>` layout; `configDirs` lists them.
 //!
+//! The data directories (`$XDG_DATA_HOME`, then `$XDG_DATA_DIRS`, default
+//! `/usr/local/share:/usr/share`) are listed by `dataDirs`, for lookups such as
+//! `applications/` and `icons/`. Desktop files are read with `DesktopEntry`
+//! (built on the group-generic `keyfile` parser), and `exec.argv` turns their
+//! `Exec` value into an argument vector without ever building a shell string.
+//!
 //! Following the XDG spec, an unset, empty or relative variable is ignored.
 //!
 //! The environment is supplied by the caller (normally
@@ -25,6 +31,17 @@
 //! and does not need libc. Returned paths belong to the caller's allocator.
 
 const std = @import("std");
+
+pub const keyfile = @import("keyfile.zig");
+pub const exec = @import("exec.zig");
+pub const entry = @import("entry.zig");
+pub const DesktopEntry = entry.DesktopEntry;
+
+test {
+    _ = keyfile;
+    _ = exec;
+    _ = entry;
+}
 
 pub const Kind = enum { config, data, state, cache, runtime };
 
@@ -96,11 +113,41 @@ pub fn configDirs(
     errdefer for (list.items) |p| gpa.free(p);
     const slash = if (name != null) "/" else "";
     var it = std.mem.splitScalar(u8, dirs, ':');
-    while (it.next()) |entry| {
-        const dir = std.mem.trimEnd(u8, absolute(entry) orelse continue, "/");
+    while (it.next()) |item| {
+        const dir = std.mem.trimEnd(u8, absolute(item) orelse continue, "/");
         try list.ensureUnusedCapacity(gpa, 1);
         list.appendAssumeCapacity(
             try std.fmt.allocPrint(gpa, "{s}/{s}{s}{s}", .{ dir, tool, slash, name orelse "" }),
+        );
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+/// The data search path, highest priority first: `<dir>[/<subdir>]` for
+/// `$XDG_DATA_HOME` (or `~/.local/share`; left out when there is no home), then
+/// each absolute `$XDG_DATA_DIRS` entry, or `/usr/local/share` and `/usr/share`
+/// when the variable is unset or empty. `subdir` is one path component such as
+/// `applications`. Free with `freePaths`.
+pub fn dataDirs(gpa: std.mem.Allocator, subdir: ?[]const u8, options: Options) ![][]u8 {
+    if (subdir) |n| if (!validName(n)) return error.InvalidName;
+    const dirs = nonempty(env(options.environ, "XDG_DATA_DIRS")) orelse "/usr/local/share:/usr/share";
+    var list: std.ArrayList([]u8) = .empty;
+    defer list.deinit(gpa);
+    errdefer for (list.items) |p| gpa.free(p);
+    const slash = if (subdir != null) "/" else "";
+    if (base(gpa, .data, options)) |home_dir| {
+        defer gpa.free(home_dir);
+        try list.ensureUnusedCapacity(gpa, 1);
+        list.appendAssumeCapacity(
+            try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ home_dir, slash, subdir orelse "" }),
+        );
+    } else |err| if (err != error.NoHome) return err;
+    var it = std.mem.splitScalar(u8, dirs, ':');
+    while (it.next()) |item| {
+        const dir = trimSlash(absolute(item) orelse continue);
+        try list.ensureUnusedCapacity(gpa, 1);
+        list.appendAssumeCapacity(
+            try std.fmt.allocPrint(gpa, "{s}{s}{s}", .{ if (dir.len == 1) "" else dir, slash, subdir orelse "" }),
         );
     }
     return list.toOwnedSlice(gpa);
@@ -375,4 +422,39 @@ test "xdg: config dirs follow XDG_CONFIG_DIRS, else /etc/xdg" {
         error.InvalidTool,
         configDirs(a, "../x", null, .{ .environ = e, .uid = 0 }),
     );
+}
+
+test "xdg: data dirs are the data home, then XDG_DATA_DIRS" {
+    const a = std.testing.allocator;
+    const e: std.process.Environ = .{
+        .block = .{
+            .slice = &[_:null]?[*:0]const u8{
+                "HOME=/h",
+                "XDG_DATA_DIRS=/opt/share/:relative::/usr/share",
+            },
+        },
+    };
+    const paths = try dataDirs(a, "applications", .{ .environ = e, .uid = 0 });
+    defer freePaths(a, paths);
+    try std.testing.expectEqual(@as(usize, 3), paths.len);
+    try std.testing.expectEqualStrings("/h/.local/share/applications", paths[0]);
+    try std.testing.expectEqualStrings("/opt/share/applications", paths[1]);
+    try std.testing.expectEqualStrings("/usr/share/applications", paths[2]);
+
+    const with_home: std.process.Environ = .{
+        .block = .{ .slice = &[_:null]?[*:0]const u8{ "XDG_DATA_HOME=/data", "XDG_DATA_DIRS=" } },
+    };
+    const defaults = try dataDirs(a, null, .{ .environ = with_home, .uid = 0 });
+    defer freePaths(a, defaults);
+    try std.testing.expectEqual(@as(usize, 3), defaults.len);
+    try std.testing.expectEqualStrings("/data", defaults[0]);
+    try std.testing.expectEqualStrings("/usr/local/share", defaults[1]);
+    try std.testing.expectEqualStrings("/usr/share", defaults[2]);
+
+    // No home and no data home: only the system directories.
+    const none = try dataDirs(a, "icons", .{ .uid = 0 });
+    defer freePaths(a, none);
+    try std.testing.expectEqual(@as(usize, 2), none.len);
+    try std.testing.expectEqualStrings("/usr/local/share/icons", none[0]);
+    try std.testing.expectError(error.InvalidName, dataDirs(a, "a/b", .{ .uid = 0 }));
 }
