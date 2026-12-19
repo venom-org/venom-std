@@ -37,12 +37,14 @@ pub const exec = @import("exec.zig");
 pub const entry = @import("entry.zig");
 pub const apps = @import("apps.zig");
 pub const DesktopEntry = entry.DesktopEntry;
+pub const icons = @import("icons.zig");
 
 test {
     _ = keyfile;
     _ = exec;
     _ = entry;
     _ = apps;
+    _ = icons;
 }
 
 pub const Kind = enum { config, data, state, cache, runtime };
