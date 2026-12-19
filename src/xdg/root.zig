@@ -23,6 +23,8 @@
 //! `applications/` and `icons/`. Desktop files are read with `DesktopEntry`
 //! (built on the group-generic `keyfile` parser), and `exec.argv` turns their
 //! `Exec` value into an argument vector without ever building a shell string.
+//! `prefixes.dirs` derives extra data directories from `PATH` (`<prefix>/bin`
+//! adds `<prefix>/share`) for callers that opt in; `dataDirs` never includes them.
 //!
 //! Following the XDG spec, an unset, empty or relative variable is ignored.
 //!
@@ -38,6 +40,7 @@ pub const entry = @import("entry.zig");
 pub const apps = @import("apps.zig");
 pub const DesktopEntry = entry.DesktopEntry;
 pub const icons = @import("icons.zig");
+pub const prefixes = @import("prefixes.zig");
 
 test {
     _ = keyfile;
@@ -45,6 +48,7 @@ test {
     _ = entry;
     _ = apps;
     _ = icons;
+    _ = prefixes;
 }
 
 pub const Kind = enum { config, data, state, cache, runtime };

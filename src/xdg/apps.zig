@@ -20,6 +20,10 @@
 //! them. They may contain terminal control characters: a consumer that draws
 //! them in a terminal must strip those first (see `App.name`).
 //!
+//! `scan` only reads the directories it is given. To also read the data
+//! directories of package managers outside the XDG ones, add
+//! `prefixes.dirs(..., "applications", ...)` after the XDG directories.
+//!
 //! `match` is the lookup from a process name, such as a pane's foreground
 //! program, to an entry. It does not look at `PATH`, `env` wrappers or
 //! arguments.
@@ -27,6 +31,8 @@
 const std = @import("std");
 const entry = @import("entry.zig");
 const exec = @import("exec.zig");
+const prefixes = @import("prefixes.zig");
+const root_mod = @import("root.zig");
 
 pub const Limits = struct {
     /// Desktop files read over the whole scan.
@@ -697,4 +703,37 @@ test "apps: match ignores shell and launcher wrappers in Exec" {
     try t.expectEqualStrings("shell.desktop", match(l, "bash").?.id);
     try t.expect(match(l, "flatpak") == null);
     try t.expect(match(l, "sh") == null);
+}
+
+test "apps: PATH prefix directories are listed only when added, and read once" {
+    var f: Fixture = try .init();
+    defer f.deinit();
+    try write(f.tmp.dir, "pfx/bin/.keep", "");
+    try write(f.tmp.dir, "pfx/share/applications/x.desktop", app("X", ""));
+    try write(f.tmp.dir, "system/y.desktop", app("Y", ""));
+    const bin = try rootPath(t.allocator, f.tmp.dir, "pfx/bin");
+    defer t.allocator.free(bin);
+    const path = try std.fmt.allocPrint(t.allocator, "{s}:{s}:{s}", .{ bin, bin, bin });
+    defer t.allocator.free(path);
+
+    var without = try scan(t.allocator, t.io, &f.dirs(), .{});
+    defer without.deinit();
+    try t.expect(without.find("x.desktop") == null);
+
+    // Read as a prefix of the XDG dirs already: not repeated.
+    const share = try rootPath(t.allocator, f.tmp.dir, "pfx/share");
+    defer t.allocator.free(share);
+    const none = try prefixes.dirs(t.allocator, t.io, path, &.{share}, "applications", .{});
+    defer root_mod.freePaths(t.allocator, none);
+    try t.expectEqual(@as(usize, 0), none.len);
+
+    const extra = try prefixes.dirs(t.allocator, t.io, path, &f.dirs(), "applications", .{});
+    defer root_mod.freePaths(t.allocator, extra);
+    try t.expectEqual(@as(usize, 1), extra.len);
+    const all = [_][]const u8{ f.user, f.system, extra[0] };
+    var with = try scan(t.allocator, t.io, &all, .{});
+    defer with.deinit();
+    try t.expect(with.find("x.desktop") != null);
+    try t.expect(with.find("y.desktop") != null);
+    try t.expectEqual(@as(usize, 2), with.find("x.desktop").?.dir_index);
 }
