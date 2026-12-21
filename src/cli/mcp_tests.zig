@@ -5,7 +5,6 @@ const testing = @import("testing.zig");
 const mcp = cli.mcp;
 const t = std.testing;
 const a = t.allocator;
-const c = std.c;
 const Value = std.json.Value;
 
 const G = testing.Generator(.{
@@ -155,29 +154,30 @@ test "mcp: catalog matches the verb schema and omits local bootstrap verbs" {
     );
 }
 
-/// Feed `input` from a file, run the adapter to EOF, return its stdout.
+test "mcp: a product may say which tools only read" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const line = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n";
+    for ([_]bool{ false, true }) |hint| {
+        const out = try testing.mcpSession(G, aa, line, .{ .read_only_hint = hint });
+        const result = (try lines(aa, out))[0].object.get("result").?;
+        const tools = result.object.get("tools").?.array.items;
+        // The grants none, read, write and spawn.
+        for (
+            [_][]const u8{ "ping", "echo", "pane_dset__title", "grant_dissue" },
+            [_]bool{ true, true, false, false },
+        ) |name, reads| {
+            const annotations = (try toolNamed(tools, name)).object.get("annotations");
+            try t.expectEqual(hint and reads, annotations != null);
+            if (annotations) |it| try t.expect(proto.json.flag(it, "readOnlyHint"));
+        }
+    }
+}
+
+/// The adapter's stdout for `input`.
 fn session(arena: std.mem.Allocator, input: []const u8, socket: ?[]const u8) ![]const u8 {
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "input", .data = input });
-    var buf: [64]u8 = undefined;
-    const path = try std.fmt.bufPrintSentinel(&buf, ".zig-cache/tmp/{s}/input", .{tmp.sub_path}, 0);
-    const fd = c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    try t.expect(fd >= 0);
-    defer _ = c.close(fd);
-    var out: std.Io.Writer.Allocating = .init(a);
-    defer out.deinit();
-    try mcp.serve(
-        G,
-        a,
-        .{
-            .input = fd,
-            .output = &out.writer,
-            .path = .{ .socket = socket },
-            .version = "1.2.3",
-        },
-    );
-    return arena.dupe(u8, out.written());
+    return testing.mcpSession(G, arena, input, .{ .path = .{ .socket = socket } });
 }
 
 /// Every output line parsed, in order. Each must be a JSON-RPC 2.0 message.

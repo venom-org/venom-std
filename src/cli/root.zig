@@ -99,6 +99,7 @@ test {
     _ = @import("local_tests.zig");
     _ = @import("screens_tests.zig");
     _ = @import("mcp_tests.zig");
+    _ = @import("guard_tests.zig");
     _ = @import("gen_tests.zig");
     _ = @import("digest_tests.zig");
 }

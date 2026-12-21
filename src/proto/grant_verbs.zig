@@ -4,6 +4,7 @@
 const std = @import("std");
 const s = @import("schema.zig");
 const g = @import("grants.zig");
+const iface = @import("iface");
 const audit = @import("audit.zig");
 const dispatch = @import("dispatch.zig");
 const proc = @import("sys").process;
@@ -204,15 +205,74 @@ pub fn find(name: []const u8) ?*const s.Verb {
     return null;
 }
 
+/// Adds the shared grant verbs to a schema.
 pub fn merge(comptime model: s.Schema) s.Schema {
+    return mergeWith(model, &.{});
+}
+
+/// `merge`, with `members` of the product's own in the result of `whoami`,
+/// after the shared ones. `DispatcherOptions.whoami` fills them. One that not
+/// every caller has is not `required`.
+pub fn mergeWith(comptime model: s.Schema, comptime members: []const s.Field) s.Schema {
     for (model.verbs) |v| if (find(v.name) != null) @compileError(
         "product cannot override shared grant verbs",
     );
-    const all = model.verbs[0..model.verbs.len].* ++ verbs;
+    for (members) |m| for (principal.fields.?) |f| if (std.mem.eql(u8, m.name, f.name))
+        @compileError("product cannot override the whoami member '" ++ m.name ++ "'");
+    var shared = verbs;
+    for (&shared) |*v| if (std.mem.eql(u8, v.name, "whoami")) {
+        v.result.fields = principal.fields.? ++ members;
+    };
+    const all = model.verbs[0..model.verbs.len].* ++ shared;
     var out = model;
     out.verbs = &all;
     return out;
 }
+
+/// Fills the members that a product adds to the result of `whoami`. Only that
+/// verb has them: the principal in `hello` and those of `grant.list` do not.
+/// It runs synchronously: keep it cheap and do not block. An error ends the
+/// call with `internal`.
+pub const Whoami = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        whoami: *const fn (*anyopaque, who: g.Identity, to: *Members) anyerror!void,
+    };
+
+    /// The result on its way to the caller.
+    pub const Members = struct {
+        /// Lives until the call is answered.
+        arena: std.mem.Allocator,
+        object: *std.json.ObjectMap,
+
+        /// `value` is anything JSON can encode; null optional fields are left
+        /// out. A shared member cannot be replaced.
+        pub fn put(self: *Members, name: []const u8, value: anytype) !void {
+            if (self.object.contains(name)) return error.MemberExists;
+            const parsed = try std.json.parseFromSliceLeaky(
+                std.json.Value,
+                self.arena,
+                try json.omitNull(self.arena, value),
+                .{},
+            );
+            try self.object.put(self.arena, try self.arena.dupe(u8, name), parsed);
+        }
+    };
+
+    pub fn init(impl: anytype) Whoami {
+        const T = @typeInfo(@TypeOf(impl)).pointer.child;
+        iface.assertImplements(VTable, T);
+        return .{ .ptr = impl, .vtable = &struct {
+            const vt: VTable = .{ .whoami = whoami };
+
+            fn whoami(ptr: *anyopaque, who: g.Identity, to: *Members) anyerror!void {
+                return iface.cast(T, ptr).whoami(who, to);
+            }
+        }.vt };
+    }
+};
 
 pub fn principalValue(
     a: std.mem.Allocator,
@@ -263,7 +323,7 @@ pub fn principalValue(
 /// The shared grant verbs, one handler each.
 const Verb = enum { whoami, @"grant.list", @"grant.issue", @"grant.revoke", audit };
 
-pub fn call(_: *dispatch.Dispatcher, c: *dispatch.Call) anyerror!void {
+pub fn call(d: *dispatch.Dispatcher, c: *dispatch.Call) anyerror!void {
     const reg = c.conn.registry orelse return c.fail(
         "internal.registry",
         "no grant registry attached",
@@ -272,17 +332,22 @@ pub fn call(_: *dispatch.Dispatcher, c: *dispatch.Call) anyerror!void {
 
     // The dispatcher calls this only for the verbs in `verbs`.
     return switch (std.meta.stringToEnum(Verb, c.verb.name).?) {
-        .whoami => c.ok(try principalValue(
-            c.arena(),
-            reg,
-            c.conn.identity,
-            c.conn.identity.principal,
-        )),
+        .whoami => answerWhoami(d, c, reg),
         .@"grant.list" => list(c, reg),
         .@"grant.issue" => issue(c, reg),
         .@"grant.revoke" => revoke(c, reg),
         .audit => recent(c),
     };
+}
+
+fn answerWhoami(d: *dispatch.Dispatcher, c: *dispatch.Call, reg: *g.Registry) !void {
+    const who = c.conn.identity;
+    var value = try principalValue(c.arena(), reg, who, who.principal);
+    if (d.options.whoami) |product| {
+        var members: Whoami.Members = .{ .arena = c.arena(), .object = &value.object };
+        try product.vtable.whoami(product.ptr, who, &members);
+    }
+    return c.ok(value);
 }
 
 fn issue(c: *dispatch.Call, reg: *g.Registry) !void {

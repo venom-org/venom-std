@@ -348,9 +348,36 @@ it allows every right everywhere; on one resource (`admin` on `config:root`) it
 allows every right on that resource and what it contains, never a check for
 `admin` with no resource named, and it delegates only within its scope.
 
+A right can be too wide for a caller: `spawn` starts processes, and also issues
+and revokes grants. `DispatcherOptions.guard = proto.Guard.init(&product)`
+refuses verbs to callers whose grants allow them. Its
+`refuse(*Product, proto.grants.Identity, *const proto.schema.Verb) ?proto.Refusal`
+is asked after the grant check for every verb the dispatcher answers, the shared
+ones included, so on the socket, over MCP and from the CLI alike; null lets the
+call through, and a `Refusal` holds a `denied.*` code and a message. To confine a
+caller, name what it may call and refuse the rest:
+
+```zig
+pub fn refuse(
+    self: *Product,
+    who: proto.grants.Identity,
+    verb: *const proto.schema.Verb,
+) ?proto.Refusal {
+    if (!self.isAgent(who)) return null;
+    for (agent_verbs) |name| if (std.mem.eql(u8, name, verb.name)) return null;
+    return .{ .code = "denied.agent_caller", .message = "agents may not" };
+}
+```
+
 The CLI generator merges the shared `whoami`, `grant.list`, `grant.issue`,
 `grant.revoke` and `audit` schema bundle automatically. The dispatcher supplies
 their handlers. Non-generator consumers can use `proto.grant_verbs.merge`.
+A product may add members of its own to the result of `whoami`: declare them in
+the `whoami` member of the bootstrap extension (or `grant_verbs.mergeWith`), and
+fill them with `DispatcherOptions.whoami`, whose
+`whoami(*Product, proto.grants.Identity, *Members) !void` calls
+`to.put("agent", value)`. The shared members cannot be replaced, and the
+principal in `hello` and in `grant.list` stays as it is.
 `grant.issue` takes an optional tool `namespace` (`[a-z][a-z0-9-]{0,31}`):
 the owner and `admin` callers may pass any but the owner's namespace, other
 issuers only their own, and an omitted namespace inherits the issuer's. The
@@ -515,7 +542,8 @@ const App = cli.WithBootstrap(model, cli.manifest.examples(@import("verbs.zon"))
 });
 ```
 
-Both extension members are optional. Parameters are normalized and validated
+Every extension member is optional; `whoami` is the third (see *Caller identity
+and grants*), a list of field records. Parameters are normalized and validated
 with the manifest parser before generating help, docs, completions and digest.
 `App.schema` excludes local verbs; `App.verbs` and the complete digest include
 them. `serve` remains absent from daemon dispatch and MCP. The startup policy
@@ -612,6 +640,11 @@ commands get a skill section; interactive commands are omitted. Interactive
 commands require terminals on stdin and stdout, else `unsupported.terminal`
 (exit 10) precedes handler invocation. `stdin` and `stdout_fd` identify those
 descriptors (defaults 0 and 1). Local dispatch never invokes the startup hook.
+
+`RunOptions.read_only_hint` (`mcp.Options` has it too) makes `<tool> mcp` give
+each tool whose verb needs the grant `none` or `read` the annotation
+`readOnlyHint`, with which a harness may run it without asking. It is off by
+default: turn it on only when no verb with those grants changes anything.
 
 Parameters use `--name value` or `--name=value`; dash-leading values require
 `=`. A boolean flag alone (`--follow`, with no value or another option after

@@ -55,6 +55,8 @@ pub const Options = struct {
     path: proto.SocketOptions = .{},
     version: []const u8 = "0.0.0",
     interrupted: ?*const std.atomic.Value(bool) = null,
+    /// See `Catalog`.
+    read_only_hint: bool = false,
 };
 
 /// Run the adapter until stdin closes or `interrupted` is set.
@@ -67,8 +69,21 @@ pub fn serve(comptime G: type, gpa: Allocator, options: Options) !void {
 
 // ---------------------------------------------------------------- catalog
 
+pub const Catalog = struct {
+    /// Give each tool whose verb needs the grant `none` or `read` the
+    /// annotation `readOnlyHint`, with which a harness may run it without
+    /// asking. For a product none of whose tools changes anything with those
+    /// grants. That is not so everywhere: a verb may ask for `read` at the
+    /// gate and check a stronger right on what it finds.
+    read_only_hint: bool = false,
+};
+
 /// The `tools/list` result, built from the verb model. Allocated in `a`.
 pub fn catalog(comptime G: type, a: Allocator) !Value {
+    return catalogWith(G, a, .{});
+}
+
+pub fn catalogWith(comptime G: type, a: Allocator, options: Catalog) !Value {
     var tools = std.json.Array.init(a);
     inline for (&G.verbs) |*v| if (comptime !G.isLocal(v.name)) {
         var tool: Value = .{ .object = .empty };
@@ -80,6 +95,11 @@ pub fn catalog(comptime G: type, a: Allocator) !Value {
         );
         try tool.object.put(a, "inputSchema", try objectSchema(a, v.params));
         try tool.object.put(a, "outputSchema", try outputSchema(a, v));
+        if (options.read_only_hint and (v.grant == .none or v.grant == .read)) {
+            var annotations: Value = .{ .object = .empty };
+            try annotations.object.put(a, "readOnlyHint", .{ .bool = true });
+            try tool.object.put(a, "annotations", annotations);
+        }
         try tools.append(tool);
     };
     var result: Value = .{ .object = .empty };
@@ -270,7 +290,11 @@ fn Adapter(comptime G: type) type {
                 .tools = .null,
             };
             errdefer self.catalog_arena.deinit();
-            self.tools = try catalog(G, self.catalog_arena.allocator());
+            self.tools = try catalogWith(
+                G,
+                self.catalog_arena.allocator(),
+                .{ .read_only_hint = options.read_only_hint },
+            );
         }
 
         fn deinit(self: *Self) void {
