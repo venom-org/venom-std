@@ -831,6 +831,118 @@ test "deny before handler, explicit allow, none and live stream revocation" {
     );
 }
 
+/// Refuses the verbs it is told to, and adds a member to `whoami`.
+const Product = struct {
+    refused: []const []const u8 = &.{},
+    asked: usize = 0,
+    member: []const u8 = "agent",
+
+    pub fn refuse(self: *Product, _: p.grants.Identity, verb: *const S.Verb) ?p.Refusal {
+        self.asked += 1;
+        for (self.refused) |name| if (std.mem.eql(u8, name, verb.name))
+            return .{ .code = "denied.agent_caller", .message = "not for agents" };
+        return null;
+    }
+
+    pub fn whoami(
+        self: *Product,
+        who: p.grants.Identity,
+        to: *p.grant_verbs.Whoami.Members,
+    ) anyerror!void {
+        if (who.principal != p.grants.owner) try to.put(self.member, "a7");
+    }
+};
+
+test "a guard refuses what the grants allow, never the other way round" {
+    var v: Verbs = .{};
+    defer v.deinit();
+    var product: Product = .{};
+    var d = try v.dispatcher(.{ .guard = .init(&product) });
+    defer d.deinit();
+    var peer = try Peer.init(a, cancel);
+    defer peer.deinit();
+    var registry = try p.grants.Registry.init(a, "venom-test", .{});
+    defer registry.deinit();
+    peer.conn.registry = &registry;
+    const issue = "{\"id\":1,\"verb\":\"grant.issue\",\"params\":{\"grants\":[]}}";
+
+    // Without the right the guard is not even asked.
+    try expectError(try peer.one(&d, issue), 1, "denied.spawn");
+    try t.expectEqual(@as(usize, 0), product.asked);
+
+    const issued = try registry.issueChild(
+        .{ .principal = p.grants.owner },
+        .{ .grants = &.{
+            .{ .right = .spawn, .scope = "*" },
+            .{ .right = .write, .scope = "*" },
+        } },
+        p.grants.nowSeconds(),
+    );
+    defer a.free(issued.token);
+    peer.conn.identity.principal = issued.principal;
+    try t.expect((try peer.one(&d, issue)).body == .ok);
+    const entries = registry.entries.items.len;
+
+    product.refused = &.{ "grant.issue", "grant.revoke", "pane.set_title" };
+    const refused = try peer.one(&d, issue);
+    try expectError(refused, 1, "denied.agent_caller");
+    try t.expectEqualStrings("not for agents", refused.body.@"error".message);
+    const data = refused.body.@"error".data.?;
+    try t.expectEqualStrings("grant.issue", p.json.str(data, "verb").?);
+    try t.expect(p.json.str(data, "principal") != null);
+    // Refused before its params are looked at, and a verb of the product too.
+    try expectError(
+        try peer.one(&d, "{\"id\":2,\"verb\":\"grant.revoke\"}"),
+        2,
+        "denied.agent_caller",
+    );
+    try expectError(
+        try peer.one(&d, "{\"id\":3,\"verb\":\"pane.set_title\"}"),
+        3,
+        "denied.agent_caller",
+    );
+    try t.expectEqual(@as(usize, 0), v.nop.calls);
+    try t.expectEqual(entries, registry.entries.items.len);
+
+    // An open stream ends when the guard changes its mind.
+    _ = try peer.send(&d, "{\"id\":4,\"verb\":\"watch\"}");
+    try d.tick();
+    try t.expectEqual(@as(usize, 1), d.inflight());
+    product.refused = &.{"watch"};
+    try d.tick();
+    try expectError(try expectOne(try peer.take()), 4, "denied.agent_caller");
+    try t.expectEqual(@as(usize, 0), d.inflight());
+}
+
+test "whoami has the product's members, and keeps the shared ones" {
+    const bare: S.Schema = .{ .tool = "venom", .summary = "Who", .verbs = &.{} };
+    const who_model = comptime p.grant_verbs.mergeWith(bare, &.{
+        .{ .name = "agent", .summary = "The calling agent", .type = S.string },
+    });
+    var product: Product = .{};
+    var d = try p.Dispatcher.init(a, &who_model, &.{}, .{ .whoami = .init(&product) }, null);
+    defer d.deinit();
+    var peer = try Peer.init(a, .{});
+    defer peer.deinit();
+    var registry = try p.grants.Registry.init(a, "venom", .{});
+    defer registry.deinit();
+    peer.conn.registry = &registry;
+    const ask = "{\"id\":1,\"verb\":\"whoami\"}";
+
+    var r = try peer.one(&d, ask);
+    try t.expectEqualStrings("a7", p.json.str(r.body.ok, "agent").?);
+    try t.expectEqualStrings("unknown", p.json.str(r.body.ok, "principal").?);
+    // One that is not in the schema, and one that would replace a shared one.
+    product.member = "colour";
+    try expectError(try peer.one(&d, ask), 1, "internal.result");
+    product.member = "principal";
+    try expectError(try peer.one(&d, ask), 1, "internal");
+
+    peer.conn.identity.principal = p.grants.owner;
+    r = try peer.one(&d, ask);
+    try t.expect(p.json.get(r.body.ok, "agent") == null);
+}
+
 const NamespaceEcho = struct {
     pub fn call(_: *NamespaceEcho, call_: *p.Call) anyerror!void {
         return call_.ok(.{ .text = call_.namespace() });

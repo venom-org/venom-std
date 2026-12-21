@@ -20,6 +20,7 @@ const schema = @import("schema.zig");
 const Connection = wire.Connection;
 const grants = @import("grants.zig");
 const grant_verbs = @import("grant_verbs.zig");
+const guard = @import("guard.zig");
 const listing = @import("listing.zig");
 const catalog = @import("event_catalog.zig");
 const json = @import("json.zig");
@@ -142,6 +143,11 @@ pub const Options = struct {
     /// Event types `protocol.get` lists: the product's event log catalog.
     /// Null lists the shared catalog when the schema has an `events` verb.
     events: ?[]const catalog.Entry = null,
+    /// Refuses verbs to callers whose grants allow them. Null refuses none.
+    guard: ?guard.Guard = null,
+    /// Adds the product's members to the result of `whoami`. They must be in
+    /// the schema too: see `grant_verbs.mergeWith`.
+    whoami: ?grant_verbs.Whoami = null,
 };
 
 /// An in-flight request. Valid until it is finished or cancelled, and never
@@ -470,17 +476,28 @@ pub const Dispatcher = struct {
         var i: usize = 0;
         while (i < self.calls.count()) {
             const active = self.calls.values()[i];
-            if (active.verb.streams and gate(active.conn, active.verb) != null) {
-                const ticket = active.ticket;
-                const code = if (std.mem.eql(u8, active.verb.name, "events"))
-                    "denied.event_scope"
-                else
-                    denialCode(active.verb.grant);
-                active.fail(code, "stream authorization revoked", null) catch |err| {
-                    if (err == error.OutOfMemory) return err;
-                    if (self.get(ticket)) |open| self.end(open);
-                };
-            } else i += 1;
+            const denial = if (active.verb.streams)
+                self.gate(active.conn, active.verb)
+            else
+                null;
+            const why: guard.Refusal = switch (denial orelse {
+                i += 1;
+                continue;
+            }) {
+                .refusal => |refusal| refusal,
+                .grant => .{
+                    .code = if (std.mem.eql(u8, active.verb.name, "events"))
+                        "denied.event_scope"
+                    else
+                        denialCode(active.verb.grant),
+                    .message = "stream authorization revoked",
+                },
+            };
+            const ticket = active.ticket;
+            active.fail(why.code, why.message, null) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                if (self.get(ticket)) |open| self.end(open);
+            };
         }
     }
 
@@ -570,7 +587,7 @@ pub const Dispatcher = struct {
                 "unknown verb",
                 .{ .verb = req.verb },
             );
-        const denial = gate(conn, verb);
+        const denial = self.gate(conn, verb);
         if (verb.grant == .admin)
             if (conn.audit) |log| log.record(
                 .{
@@ -579,28 +596,35 @@ pub const Dispatcher = struct {
                     .pid = conn.identity.peer_pid,
                     .verb = verb.name,
                     .right = verb.grant,
-                    .code = denial,
+                    .code = if (denial) |d| d.code() else null,
                 },
             );
-        if (denial) |code| {
+        if (denial) |d| {
             if (conn.registry) |r| r.denied(
                 conn.identity,
                 verb.name,
                 verb.grant,
-                code,
+                d.code(),
                 verb.resource,
             );
             var principal_buf: [24]u8 = undefined;
-            return self.reject(
-                conn,
-                req.id,
-                code,
-                "caller lacks the required grant",
-                .{
-                    .right = @tagName(verb.grant),
-                    .principal = grants.name(conn.identity.principal, &principal_buf),
-                },
-            );
+            const principal = grants.name(conn.identity.principal, &principal_buf);
+            return switch (d) {
+                .grant => |code| self.reject(
+                    conn,
+                    req.id,
+                    code,
+                    "caller lacks the required grant",
+                    .{ .right = @tagName(verb.grant), .principal = principal },
+                ),
+                .refusal => |refusal| self.reject(
+                    conn,
+                    req.id,
+                    refusal.code,
+                    refusal.message,
+                    .{ .verb = verb.name, .principal = principal },
+                ),
+            };
         }
         if (try schema.validateParams(
             arena,
@@ -655,6 +679,17 @@ pub const Dispatcher = struct {
             }
             if (err == error.OutOfMemory) return err;
         };
+    }
+
+    /// Why `conn` may not call `verb` now, or null when it may: its grants
+    /// first, then the product's guard.
+    fn gate(self: *const Dispatcher, conn: *const Connection, verb: *const schema.Verb) ?Denial {
+        if (missingGrant(conn, verb)) |code| return .{ .grant = code };
+        const g = self.options.guard orelse return null;
+        const refusal = g.vtable.refuse(g.ptr, conn.identity, verb) orelse return null;
+        std.debug.assert(errors.knownCode(refusal.code) and
+            errors.class(refusal.code) == .denied);
+        return .{ .refusal = refusal };
     }
 
     /// `protocol.get`: this server's verbs, events and hello capabilities.
@@ -804,7 +839,22 @@ fn denialCode(right: grants.Right) []const u8 {
     };
 }
 
-fn gate(conn: *const Connection, verb: *const schema.Verb) ?[]const u8 {
+/// Why the gate is closed.
+const Denial = union(enum) {
+    /// The caller lacks the verb's grant: the code that says so.
+    grant: []const u8,
+    /// The product's guard refused it.
+    refusal: guard.Refusal,
+
+    fn code(self: Denial) []const u8 {
+        return switch (self) {
+            .grant => |text| text,
+            .refusal => |refusal| refusal.code,
+        };
+    }
+};
+
+fn missingGrant(conn: *const Connection, verb: *const schema.Verb) ?[]const u8 {
     const right = verb.grant;
     if (conn.registry) |r| {
         const now = grants.nowSeconds();

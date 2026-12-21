@@ -173,6 +173,8 @@ pub const Options = struct {
     /// The daemon's event log catalog, for the offline `protocol` listing.
     /// Null lists the shared catalog when the schema has an `events` verb.
     events: ?[]const proto.events.catalog.Entry = null,
+    /// `<tool> mcp` says which tools only read: see `mcp.Catalog`.
+    read_only_hint: bool = false,
 };
 
 /// The human `doctor` report's title and sections. Null name and description
@@ -440,6 +442,7 @@ fn serveMcp(
             .path = path,
             .version = options.version,
             .interrupted = options.interrupted,
+            .read_only_hint = options.read_only_hint,
         },
     );
     return 0;

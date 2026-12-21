@@ -42,6 +42,8 @@ const ping: s.Verb = .{
 /// is the compiled bootstrap extension, separate from the closed format-1
 /// manifest, `.{}` for none. `serve_params` uses manifest parameter records
 /// (including native defaults).
+/// `whoami` holds the product's members of the `whoami` result, as manifest
+/// field records; `proto.DispatcherOptions.whoami` fills them.
 /// `startup` is an optional shared.StartupPolicy keyed to a product verb.
 /// `local` holds product-local commands, served by Local.init at run time.
 pub fn WithBootstrap(
@@ -53,6 +55,7 @@ pub fn WithBootstrap(
     for (@typeInfo(@TypeOf(extension)).@"struct".field_names) |name| {
         if (!std.mem.eql(u8, name, "serve_params") and
             !std.mem.eql(u8, name, "startup") and
+            !std.mem.eql(u8, name, "whoami") and
             !std.mem.eql(u8, name, "local"))
             @compileError("cli: unknown bootstrap extension member '" ++ name ++ "'");
     }
@@ -60,9 +63,18 @@ pub fn WithBootstrap(
         .{ .verb = extension.startup.verb, .summary = extension.startup.summary }
     else
         null;
-    const model = proto.listing.merge(
-        proto.grant_verbs.merge(shared.merge(shared.withPolicy(input, policy))),
-    );
+    const members = if (@hasField(@TypeOf(extension), "whoami")) manifest.normalize(
+        .{ .format = 1, .tool = input.tool, .summary = input.summary, .verbs = .{.{
+            .name = "whoami",
+            .summary = "The product's members",
+            .grant = .none,
+            .result = .{ .kind = .object, .fields = extension.whoami },
+        }} },
+    ).verbs[0].result.fields.? else &.{};
+    const model = proto.listing.merge(proto.grant_verbs.mergeWith(
+        shared.merge(shared.withPolicy(input, policy)),
+        members,
+    ));
     const records = if (@hasField(@TypeOf(extension), "local")) extension.local else .{};
     const product = manifest.normalizeLocal(
         .{ .format = 1, .tool = input.tool, .summary = input.summary, .verbs = records },
