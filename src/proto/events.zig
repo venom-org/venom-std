@@ -474,23 +474,26 @@ pub const Log = struct {
             n += 1;
         }
 
+        const empty = try self.envelope(
+            self.high,
+            ts,
+            "state.snapshot",
+            .{ .reason = reason, .entities = visible[0..0], .complete = false },
+        );
+        defer self.gpa.free(empty);
+
         var start: usize = 0;
         while (true) {
+            // Each entity is measured by itself: encoding the chunk again for
+            // every entity it takes would be quadratic in the chunk's size.
+            var size = empty.len;
             var end = start;
-            while (end < n) {
-                const bytes = try self.envelope(
-                    self.high,
-                    ts,
-                    "state.snapshot",
-                    .{
-                        .reason = reason,
-                        .entities = visible[start .. end + 1],
-                        .complete = end + 1 == n,
-                    },
-                );
-                defer self.gpa.free(bytes);
-                if (!fits(c, bytes.len)) break;
-                end += 1;
+            while (end < n) : (end += 1) {
+                const comma = @intFromBool(end > start);
+                const next = size + comma + jsonSize(visible[end]);
+                // The last chunk says `true`, one byte less than `false`.
+                if (!fits(c, next - @intFromBool(end + 1 == n))) break;
+                size = next;
             }
             if (end == start and start < n)
                 return c.fail(
@@ -580,6 +583,14 @@ pub const Log = struct {
         }
     }
 };
+
+/// The length of `value` as JSON.
+fn jsonSize(value: anytype) usize {
+    var buffer: [256]u8 = undefined;
+    var counter: std.Io.Writer.Discarding = .init(&buffer);
+    std.json.Stringify.value(value, .{}, &counter.writer) catch unreachable; // it never fails
+    return @intCast(counter.fullCount());
+}
 
 fn fits(c: *const d.Call, size: usize) bool {
     // Connection.sendMessage applies the NDJSON limit before CONTROL wrapping.

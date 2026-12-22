@@ -246,6 +246,67 @@ test "events: snapshot filters, chunking, oversized entity and bounded view" {
     try has(&c, "unavailable.event_gap");
 }
 
+test "events: a snapshot fills each chunk up to the frame limit, in order" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // Contents of different lengths, with characters that JSON escapes.
+    var entities: [40]e.Entity = undefined;
+    for (&entities, 0..) |*item, i| item.* = .{
+        .resource = try std.fmt.allocPrint(alloc, "pane:p{d}", .{i}),
+        .entity_type = "pane",
+        .content = try std.fmt.allocPrint(
+            alloc,
+            "{{\"title\":\"\u{e9}\n{s}\"}}",
+            .{"\\\"\\\"quoted\\\" and longer"[0 .. 2 * (i % 11)]},
+        ),
+        .event_types = &.{"pane.created"},
+    };
+    var view: View = .{ .entities = &entities };
+    var log = try e.Log.init(a, "venom-test", .{}, e.Snapshot.init(&view));
+    defer log.deinit();
+    var d = try dispatcher(&log);
+    defer d.deinit();
+
+    // Every limit in the range, so that some chunks fit to the byte.
+    for (500..700) |max_frame| {
+        var c = connection();
+        defer c.deinit();
+        c.max_frame = @intCast(max_frame);
+        try request(&d, &c, struct {}{});
+
+        var seen: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, c.output.items, '\n');
+        while (seen < entities.len) {
+            const line = lines.next().?;
+            const message = try std.json.parseFromSliceLeaky(std.json.Value, alloc, line, .{});
+            const chunk = message.object.get("item").?.object.get("data").?.object;
+            const list = chunk.get("entities").?.array.items;
+            for (list, entities[seen..][0..list.len]) |got, want|
+                try t.expectEqualStrings(want.resource, got.object.get("resource").?.string);
+            seen += list.len;
+            const complete = seen == entities.len;
+            try t.expectEqual(complete, chunk.get("complete").?.bool);
+            try t.expect(line.len <= max_frame);
+            if (complete) break;
+
+            // The next entity would not have fit. The limit leaves 16 bytes for
+            // the message around the item, which has a one-byte id here.
+            const next = entities[seen];
+            const more = try std.json.Stringify.valueAlloc(alloc, .{
+                .resource = next.resource,
+                .entity_type = next.entity_type,
+                .content = next.content,
+            }, .{});
+            const last = @intFromBool(seen + 1 == entities.len);
+            const around = "{\"id\":1,\"item\":}".len;
+            const item = line.len - around + ",".len + more.len - last;
+            try t.expect(item + 1 + 16 > max_frame);
+        }
+        try has(&c, "stream.checkpoint");
+    }
+}
+
 test "events: read scopes apply to replay and snapshot; policy reload invalidates followers" {
     var view: View = .{ .entities = &.{
         .{
