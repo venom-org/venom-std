@@ -34,6 +34,7 @@ pub const mergeWith = config_verbs.mergeWith;
 pub const MergeOptions = config_verbs.MergeOptions;
 pub const ErrorCode = config_verbs.ErrorCode;
 pub const configPath = paths.configPath;
+pub const absolutePath = paths.absolutePath;
 pub const defaultsPaths = paths.defaultsPaths;
 pub const freePaths = paths.freePaths;
 

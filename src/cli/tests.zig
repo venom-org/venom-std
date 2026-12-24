@@ -83,6 +83,18 @@ test "cli: usage errors preserve --json and validation refinements" {
             .code = "invalid_params.usage",
         },
         .{
+            .argv = &.{ "pane", "set-title", "--text=x", "--server", "--json" },
+            .code = "invalid_params.usage",
+        },
+        .{
+            .argv = &.{ "pane", "set-title", "--text=x", "--server=../x", "--json" },
+            .code = "invalid_params.server",
+        },
+        .{
+            .argv = &.{ "pane", "set-title", "--text=x", "--server=a", "--socket=/s", "--json" },
+            .code = "invalid_params.usage",
+        },
+        .{
             .argv = &.{ "pane", "set-title", "--text=x", "--count=2.0", "--json" },
             .code = "invalid_params.type",
         },
@@ -109,6 +121,13 @@ test "cli: usage errors preserve --json and validation refinements" {
         try std.testing.expect(call.failure != null);
         try std.testing.expectEqualStrings(c.code, call.failure.?.code);
     }
+
+    const named = try G.parse(
+        arena.allocator(),
+        &.{ "--server", "work", "pane", "set-title", "--text=x" },
+    );
+    try std.testing.expect(named.failure == null);
+    try std.testing.expectEqualStrings("work", named.server.?);
 
     const valid = try G.parse(
         arena.allocator(),

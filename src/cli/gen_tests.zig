@@ -217,7 +217,7 @@ test "gen: completions derive the command tree, flags and choices" {
         try contains(script, "'pane.set_title'");
         try contains(script, "'set-title'");
         try contains(script, "'title value' 'mode enum' 'sticky bool'");
-        try contains(script, "'json switch' 'socket path' 'help switch'");
+        try contains(script, "'json switch' 'server value' 'socket path' 'help switch'");
         try contains(script, if (shell == .fish) "'it\\'s' 'a|b'" else "'it'\\''s' 'a|b'");
         // Nothing contacts the daemon: no command other than the generated
         // functions and shell builtins is invoked.

@@ -294,7 +294,7 @@ fn conventions(w: W, tool: []const u8) !void {
     try w.print(
         \\- Subcommands are space-separated (`{0s} grant issue`); the exact dotted wire name is also accepted (`{0s} grant.issue`).
         \\- Every parameter is a named flag: `--name value` or `--name=value`. Values starting with `-` must use `=`. A boolean flag alone means true; otherwise give `=true` or `=false`; arrays and objects take one JSON value. Flags cannot repeat and there are no positional arguments.
-        \\- Global options: `--json`, `--socket <path>`, `--help`. With `--json`, stdout holds only the result or `{{"error":...}}`; diagnostics go to stderr.
+        \\- Global options: `--json`, `--server <name>`, `--socket <path>`, `--help`. With `--json`, stdout holds only the result or `{{"error":...}}`; diagnostics go to stderr.
         \\- Streaming commands with `--json` print one JSON item per line; the final success summary is validated (and sets the exit status) but not printed.
         \\- Match `error.code` and the exit status, never English messages.
         \\
@@ -505,7 +505,7 @@ fn overview(comptime G: type, w: W, full: bool) !void {
     try w.writeAll("\n.SH SYNOPSIS\n.B ");
     try roff(w, tool);
     try w.writeAll(
-        "\n<command> [\\-\\-json] [\\-\\-socket path] [\\-\\-help] [options]\n.SH DESCRIPTION\n",
+        "\n<command> [\\-\\-json] [\\-\\-server name] [\\-\\-socket path] [\\-\\-help] [options]\n.SH DESCRIPTION\n",
     );
 
     try w.writeAll(

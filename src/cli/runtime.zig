@@ -2,6 +2,7 @@ const std = @import("std");
 const proto = @import("proto");
 const iface = @import("iface");
 const sys = @import("sys");
+const xdg = @import("xdg");
 const nowMs = sys.clock.monotonicMs;
 const cli = @import("root.zig");
 const mcp = @import("mcp.zig");
@@ -256,7 +257,18 @@ fn runLocal(
     if (call.failure) |f| return usageFailure(G, a, options, call, f);
     if (call.help) return showHelp(G, a, options, call);
 
-    const path: proto.SocketOptions = .{ .socket = call.socket, .environ = options.environ };
+    const path: proto.SocketOptions = .{
+        .socket = if (call.server) |name| xdg.serverSocket(
+            a,
+            G.schema.tool,
+            name,
+            .{ .environ = options.environ, .uid = std.c.getuid() },
+        ) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return transportFailure(G, a, options, call, .{ .environ = options.environ }, err);
+        } else call.socket,
+        .environ = options.environ,
+    };
     // Registration is checked at compile time by G.run.
     if (G.isProductLocal(call.name)) return callLocal(G, a, options, call, path, local.?);
     if (std.meta.stringToEnum(Builtin, call.name)) |builtin| return switch (builtin) {
@@ -1066,6 +1078,7 @@ pub fn transportCode(err: anyerror) []const u8 {
         => "unavailable.not_running",
         error.PathTooLong => "unavailable.path_too_long",
         error.InvalidPath, error.InvalidToolName => "invalid_params.socket",
+        error.InvalidServer => "invalid_params.server",
         error.VersionMismatch => "protocol.version_mismatch",
         error.InvalidResponse,
         error.InvalidHello,
