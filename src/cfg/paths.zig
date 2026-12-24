@@ -5,15 +5,28 @@
 const std = @import("std");
 const xdg = @import("xdg");
 
+/// The user's config file: the one `$<TOOL>_CONFIG` names, else
 /// `<config home>/<tool>/config.json`, e.g. `~/.config/venomx/config.json`.
-/// Fails with `InvalidConfigPath` when neither `$XDG_CONFIG_HOME` nor `$HOME`
-/// is an absolute path.
+/// A relative `$<TOOL>_CONFIG` is resolved against the working directory; an
+/// empty one counts as unset. Fails with `InvalidConfigPath` when it is needed
+/// and neither `$XDG_CONFIG_HOME` nor `$HOME` is an absolute path.
 pub fn configPath(a: std.mem.Allocator, tool: []const u8, env: std.process.Environ) ![]u8 {
+    var key: [40]u8 = undefined;
+    if (env.getPosix(try xdg.envKey(&key, tool, "_CONFIG"))) |path|
+        if (path.len > 0) return absolutePath(a, path);
     return xdg.toolPath(a, .config, tool, "config.json", .{ .environ = env, .uid = 0 }) catch |err|
         switch (err) {
             error.NoHome => error.InvalidConfigPath,
             else => err,
         };
+}
+
+/// `path` made absolute against the working directory, `.` and `..` resolved.
+pub fn absolutePath(a: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (std.fs.path.isAbsolute(path)) return std.fs.path.resolve(a, &.{path});
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.c.getcwd(&buffer, buffer.len) == null) return error.InvalidConfigPath;
+    return std.fs.path.resolve(a, &.{ std.mem.sliceTo(&buffer, 0), path });
 }
 
 /// Candidate read-only defaults files, highest priority first:

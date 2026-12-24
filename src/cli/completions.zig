@@ -22,7 +22,7 @@ fn kind(t: s.Type) []const u8 {
     };
 }
 
-const globals = "'json switch' 'socket path' 'help switch'";
+const globals = "'json switch' 'server value' 'socket path' 'help switch'";
 
 const Tree = struct {
     /// Every command-tree node by canonical path ("" is the root), with its

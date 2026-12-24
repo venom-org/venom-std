@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const proto = @import("proto");
+const xdg = @import("xdg");
 const s = proto.schema;
 const Value = std.json.Value;
 const cli = @import("root.zig");
@@ -117,7 +118,13 @@ pub fn WithBootstrap(
     docs.checkPageNames(&(model.verbs[0..model.verbs.len].* ++ local ++ [_]s.Verb{ping}));
     for (model.verbs ++ local) |v| {
         _ = mcp.toolName(v.name); // fails generation for names over 128 bytes
-        for (v.params) |p| for ([_][]const u8{ "json", "socket", "help", "timeout" }) |global| {
+        for (v.params) |p| for ([_][]const u8{
+            "json",
+            "socket",
+            "server",
+            "help",
+            "timeout",
+        }) |global| {
             if (std.mem.eql(u8, p.name, global))
                 @compileError("cli: parameter collides with global flag '" ++ global ++ "'");
         };
@@ -227,6 +234,17 @@ pub fn WithBootstrap(
                         call.socket = text;
                         continue;
                     }
+                    if (std.mem.eql(u8, name, "server")) {
+                        if (bare) return bad(call, "invalid_params.usage", needs_value, name);
+                        if (!xdg.validServer(text)) return bad(
+                            call,
+                            "invalid_params.server",
+                            "a server name is 1 to 64 letters, digits, '-' or '_'",
+                            name,
+                        );
+                        call.server = text;
+                        continue;
+                    }
                     try flags.append(
                         arena,
                         .{ .name = name, .value = text, .equals = split != null, .bare = bare },
@@ -255,6 +273,12 @@ pub fn WithBootstrap(
                 }
                 if (!found) return bad(call, "invalid_params.usage", "unknown command", arg);
             }
+            if (call.socket != null and call.server != null) return bad(
+                call,
+                "invalid_params.usage",
+                "give at most one of --server and --socket",
+                "server",
+            );
             call.name = path.items;
             inline for (&verbs) |*v| if (std.mem.eql(u8, call.name, comptime spelling(v.name))) {
                 call.verb = v;
@@ -358,8 +382,8 @@ pub fn WithBootstrap(
                 }
             }
             try w.writeAll(
-                "Global options: --json  --socket <path>  --help\nDotted wire aliases are " ++
-                    "accepted. Values starting with '-' require '='.\nA bare boolean flag means " ++
+                "Global options: --json  --server <name>  --socket <path>  --help\nDotted wire " ++
+                    "aliases are accepted. Values starting with '-' require '='.\nA bare boolean flag means " ++
                     "true, or give '=true' or '=false'; arrays/objects take JSON. Flags cannot " ++
                     "repeat.\n",
             );

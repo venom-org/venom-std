@@ -23,6 +23,21 @@ def invoke(*args, code=0, env=None):
 
 with tempfile.TemporaryDirectory(prefix="venom-cli-") as directory:
     socket = str(Path(directory) / "echo.sock")
+    # A named server is a socket of that name in the runtime directory, by
+    # flag or by variable; the socket variable wins over the server one.
+    named_env = dict(os.environ, XDG_RUNTIME_DIR=directory)
+    for key in ("VENOM_ECHO_SOCKET", "VENOM_ECHO_SERVER"):
+        named_env.pop(key, None)
+    for args, extra, expected in (
+        (("--server", "work"), {}, f"{directory}/venom-echo/work.sock"),
+        ((), {"VENOM_ECHO_SERVER": "work"}, f"{directory}/venom-echo/work.sock"),
+        ((), {"VENOM_ECHO_SERVER": "work", "VENOM_ECHO_SOCKET": socket}, socket),
+        (("--server=other",), {"VENOM_ECHO_SOCKET": socket}, f"{directory}/venom-echo/other.sock"),
+    ):
+        error = json.loads(invoke("ping", *args, "--json", code=6, env={**named_env, **extra}).stdout)["error"]
+        assert error["data"]["socket"] == expected, error
+    bad = json.loads(invoke("ping", "--json", code=2, env={**named_env, "VENOM_ECHO_SERVER": "../x"}).stdout)["error"]
+    assert bad["code"] == "invalid_params.server", bad
     daemon_env = dict(os.environ, XDG_STATE_HOME=str(Path(directory) / "state"), XDG_CONFIG_HOME=str(Path(directory) / "config"))
     with subprocess.Popen([exe, "serve", "--socket", socket, "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=daemon_env) as daemon:
         try:

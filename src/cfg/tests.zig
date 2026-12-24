@@ -445,6 +445,27 @@ test "config location honors XDG and rejects relative or missing homes" {
     try std.testing.expectError(error.InvalidConfigPath, cfg.configPath(a, "test", invalid));
 }
 
+test "the tool's config variable names the config file" {
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = std.mem.sliceTo(std.c.getcwd(&cwd_buffer, cwd_buffer.len).?, 0);
+    const relative = try std.fs.path.join(a, &.{ cwd, "sub/x.json" });
+    defer a.free(relative);
+    const cases = .{
+        .{ "MY_TOOL_CONFIG=/etc/x.json", "/etc/x.json" },
+        .{ "MY_TOOL_CONFIG=/etc/./a/../x.json", "/etc/x.json" },
+        .{ "MY_TOOL_CONFIG=sub/x.json", relative },
+        .{ "MY_TOOL_CONFIG=", "/home/u/.config/my-tool/config.json" },
+    };
+    inline for (cases) |case| {
+        const env: std.process.Environ = .{
+            .block = .{ .slice = &[_:null]?[*:0]const u8{ case[0], "HOME=/home/u" } },
+        };
+        const found = try cfg.configPath(a, "my-tool", env);
+        defer a.free(found);
+        try std.testing.expectEqualStrings(case[1], found);
+    }
+}
+
 test "all config snapshot and event allocation failures release ownership" {
     // Like std.testing.checkAllAllocationFailures, but a run that needs fewer
     // allocations than the first is accepted: ArenaAllocator grows in place

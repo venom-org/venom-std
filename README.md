@@ -52,7 +52,9 @@ reads `defaults.json` there.
 A tool name (and a grant namespace) is `[a-z][a-z0-9-]{0,31}`
 (`xdg.validTool`). `xdg.envKey(buf, tool, "_SOCKET")` builds a tool's variable
 name, upper-cased with `-` as `_` (`VENOM_ECHO_SOCKET`). `xdg.socketPath` picks
-`--socket`, then `<TOOL>_SOCKET`, then the runtime directory;
+`--socket`, then `<TOOL>_SOCKET`, then the server `<TOOL>_SERVER` names, then
+the default server; `xdg.serverSocket(gpa, tool, name, options)` is the socket
+of a named server, `<runtime directory>/<name>.sock`;
 `xdg.siblingPath(gpa, socket, "lock")` names the files beside a socket, so they
 follow a `--socket` override.
 
@@ -190,7 +192,9 @@ pub fn main(init: std.process.Init) !void {
 ```
 
 `path.socket` is the `--socket` override. Otherwise the resolver checks
-`<TOOL>_SOCKET`, then `$XDG_RUNTIME_DIR/<tool>/<tool>.sock`, with
+`<TOOL>_SOCKET`, then `<TOOL>_SERVER` (a server name, for
+`$XDG_RUNTIME_DIR/<tool>/<name>.sock`), then
+`$XDG_RUNTIME_DIR/<tool>/<tool>.sock`, with
 `${TMPDIR:-/tmp}/<tool>-<real-uid>/<tool>.sock` as the fallback. A null
 `path.environ` explicitly uses an empty environment. The immediate runtime
 directory is created with 0700 and checked for ownership, permissions and
@@ -652,7 +656,8 @@ it) means true; otherwise give `=true` or `=false` (`--follow false` is
 refused). Arrays/objects use one JSON value. The generated parser applies
 defaults and the same recursive validation as daemon dispatch, rejects
 repeated options, and accepts global options between command segments.
-`--socket` selects the socket; `--help` works without a daemon. Integers accept signed decimal digits; numbers use JSON syntax.
+`--server <name>` selects a server by name and `--socket <path>` by its socket
+(not both); `--help` works without a daemon. Integers accept signed decimal digits; numbers use JSON syntax.
 
 Human success output defaults to compact JSON, one result per line, except
 `skill` (the SKILL.md text), `doctor` (the doctor screen below) and `protocol`
@@ -867,8 +872,10 @@ defer config.deinit();
 
 `cfg.configPath(gpa, tool, environ)` selects
 `$XDG_CONFIG_HOME/<tool>/config.json`, falling back to
-`$HOME/.config/<tool>/config.json`; a relative `$XDG_CONFIG_HOME` is ignored,
-and a missing or relative `$HOME` and invalid tool names fail.
+`$HOME/.config/<tool>/config.json`, unless `$<TOOL>_CONFIG` names another file
+(relative to the working directory; empty counts as unset). A relative
+`$XDG_CONFIG_HOME` is ignored, and a missing or relative `$HOME` and invalid
+tool names fail.
 A missing file uses defaults and is not created by reads.
 
 **Defaults layer.** Pass

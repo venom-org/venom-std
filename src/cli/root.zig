@@ -32,6 +32,8 @@ pub const Failure = struct {
 pub const Invocation = struct {
     json: bool = false,
     socket: ?[]const u8 = null,
+    /// `--server`: a valid server name; never set together with `socket`.
+    server: ?[]const u8 = null,
     help: bool = false,
     /// Wire name or a command group (for help).
     name: []const u8 = "",

@@ -173,8 +173,9 @@ pub const SocketOptions = struct {
     uid: u32,
 };
 
-/// Socket path, in order: `--socket`, then `$<TOOL>_SOCKET`,
-/// then `<runtime tool directory>/<tool>.sock`.
+/// Socket path, in order: `--socket`, then `$<TOOL>_SOCKET`, then the server
+/// `$<TOOL>_SERVER` names (empty counts as unset), then
+/// `<runtime tool directory>/<tool>.sock`. `--server` is `serverSocket`.
 pub fn socketPath(gpa: std.mem.Allocator, tool: []const u8, options: SocketOptions) ![:0]u8 {
     if (!validTool(tool)) return error.InvalidTool;
     var key: [40]u8 = undefined;
@@ -182,12 +183,34 @@ pub fn socketPath(gpa: std.mem.Allocator, tool: []const u8, options: SocketOptio
         if (p.len == 0 or std.mem.indexOfScalar(u8, p, 0) != null) return error.InvalidPath;
         return gpa.dupeSentinel(u8, p, 0);
     }
-    const dir = try toolPath(gpa, .runtime, tool, null, .{
+    const named = nonempty(env(options.environ, try envKey(&key, tool, "_SERVER")));
+    return serverSocket(gpa, tool, named orelse tool, .{
         .environ = options.environ,
         .uid = options.uid,
     });
+}
+
+/// The socket of the server called `name`: `<runtime tool directory>/<name>.sock`.
+/// The default server's name is the tool's.
+pub fn serverSocket(
+    gpa: std.mem.Allocator,
+    tool: []const u8,
+    name: []const u8,
+    options: Options,
+) ![:0]u8 {
+    if (!validServer(name)) return error.InvalidServer;
+    const dir = try toolPath(gpa, .runtime, tool, null, options);
     defer gpa.free(dir);
-    return std.fmt.allocPrintSentinel(gpa, "{s}/{s}.sock", .{ dir, tool }, 0);
+    return std.fmt.allocPrintSentinel(gpa, "{s}/{s}.sock", .{ dir, name }, 0);
+}
+
+/// A server name: 1 to 64 of `A-Z`, `a-z`, `0-9`, `-` and `_`, not starting
+/// with `-`. No dot, so the files next to a socket never collide with those
+/// of another server.
+pub fn validServer(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64 or name[0] == '-') return false;
+    for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_') return false;
+    return true;
 }
 
 pub fn lockPath(gpa: std.mem.Allocator, socket: []const u8) ![:0]u8 {
@@ -291,6 +314,18 @@ test "runtime paths honor tool env, XDG, TMPDIR and empty runtime fallback" {
             "/custom-tmp/venom-echo-42/venom-echo.sock",
         },
         .{ &[_:null]?[*:0]const u8{"TMPDIR="}, "/tmp/venom-echo-42/venom-echo.sock" },
+        .{
+            &[_:null]?[*:0]const u8{ "VENOM_ECHO_SERVER=work", "XDG_RUNTIME_DIR=/run/u" },
+            "/run/u/venom-echo/work.sock",
+        },
+        .{
+            &[_:null]?[*:0]const u8{ "VENOM_ECHO_SERVER=", "XDG_RUNTIME_DIR=/run/u" },
+            "/run/u/venom-echo/venom-echo.sock",
+        },
+        .{
+            &[_:null]?[*:0]const u8{ "VENOM_ECHO_SERVER=work", "VENOM_ECHO_SOCKET=/override.sock" },
+            "/override.sock",
+        },
     };
     inline for (cases) |case| {
         const environ: std.process.Environ = .{ .block = .{ .slice = case[0] } };
@@ -305,6 +340,20 @@ test "runtime paths honor tool env, XDG, TMPDIR and empty runtime fallback" {
         defer a.free(flag);
         try std.testing.expectEqualStrings("/flag.sock", flag);
     }
+}
+
+test "server names" {
+    for ([_][]const u8{ "work", "venom-echo", "A_1", "0", &@as([64]u8, @splat('x')) }) |name|
+        try std.testing.expect(validServer(name));
+    for ([_][]const u8{ "", "-x", "a.b", "a/b", "..", "a b", "é", &@as([65]u8, @splat('x')) }) |name|
+        try std.testing.expect(!validServer(name));
+    const environ: std.process.Environ = .{
+        .block = .{ .slice = &[_:null]?[*:0]const u8{"VENOM_ECHO_SERVER=../x"} },
+    };
+    try std.testing.expectError(
+        error.InvalidServer,
+        socketPath(std.testing.allocator, "venom-echo", .{ .environ = environ, .uid = 0 }),
+    );
 }
 
 test "xdg: env bases win, HOME fallbacks otherwise" {
